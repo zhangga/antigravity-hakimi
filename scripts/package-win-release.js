@@ -23,6 +23,8 @@ const INCLUDE_FILES = [
   'scripts/build-renderer.js',
   'scripts/build-hakimi-win.js',
   'scripts/pack-hakimi-asar.js',
+  'scripts/region-unlock.js',
+  'scripts/cli-unlock.js',
   'scripts/doctor.js',
   'scripts/account-switch.js',
 ];
