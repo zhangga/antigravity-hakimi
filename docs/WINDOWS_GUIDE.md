@@ -31,8 +31,9 @@ cd C:\work\github\antigravity-hakimi
 1. 编译前端监控面板（`payload\dist\meter-renderer.js`）；
 2. 只读检测本机官方 Antigravity 与 Electron Fuses 兼容性；
 3. 在临时沙盒目录复制运行环境并注入中文汉化、Context Meter 监控、模型额度/快捷键卡片、多账号冷切与双源自更新模块；
-4. 自动替换到 `%LOCALAPPDATA%\Programs\Hakimi`，并在**桌面**和**开始菜单**创建 **`哈基米`** 快捷方式；
-5. 自动启动独立版 **`哈基米`**（如不想立即启动，可加 `--no-restart`）。
+4. 对沙盒副本 `resources\bin\language_server.exe` 执行 PE32+ 账号地区解锁（官方原版始终只读不改），并 best-effort 联动解锁本机 `agy.exe` CLI；
+5. 自动替换到 `%LOCALAPPDATA%\Programs\Hakimi`，并在**桌面**和**开始菜单**创建 **`哈基米`** 快捷方式；
+6. 自动启动独立版 **`哈基米`**（如不想立即启动，可加 `--no-restart`）。
 
 > [!TIP]
 > **首次切换注意**：建议先完全退出原版 Antigravity，再双击桌面或开始菜单的 **`哈基米`** 快捷方式启动，避免两个客户端同时占用同一份 `%APPDATA%\Antigravity` 用户数据锁。
@@ -49,6 +50,8 @@ cd C:\work\github\antigravity-hakimi
 | `.\build-hakimi.ps1 --client-lang en` | 默认使用英文界面（仍可在面板内随时切换中/英） |
 | `.\build-hakimi.ps1 --from D:\Custom\Antigravity` | 手动指定非默认路径的官方只读源目录 |
 | `.\build-hakimi.ps1 --no-desktop-shortcut` | 仅保留开始菜单快捷方式，不在桌面创建图标 |
+| `.\build-hakimi.ps1 --no-cli` | 跳过本机 `agy.exe` CLI 地区解锁联动 |
+| `.\build-hakimi.ps1 --skip-region-unlock` | 跳过 `language_server.exe` 地区解锁（仅排障用，不建议） |
 
 ---
 
@@ -81,6 +84,13 @@ cd C:\work\github\antigravity-hakimi
   - **独立终端分流**：按住 **`Shift + 点击`**、右键选择「在独立终端运行」，或检测到会覆盖重启自身的命令（如 `.\build-hakimi.ps1`、`install-hakimi.bat`、`npm run build:win`）时，自动调用 Windows Terminal（`wt.exe`，无 `wt` 时自动回退系统 PowerShell/CMD 窗口）在独立窗口执行；
   - Remote SSH 窗口自动隐藏并拦截，避免把远端 Linux 命令误跑在本机 Windows 上。
 - **Markdown 单波浪线修复**：自动禁用 `remark-gfm` 单波浪线删除线，防止数值范围或路径中的单个 `~` 被误渲染为删除线，保留标准 `~~删除线~~`。
+
+### 5. 账号地区解锁（`language_server.exe` 与 `agy` CLI）
+
+- **桌面端**：构建（`.\build-hakimi.ps1`）与双源静默自更新都会在沙盒副本上解析 Go `.gopclntab` 符号表与 `authclient.ValidateAndOnboardAccount` 的 x86-64 指令特征，把 `"free-tier"` 地区资格拦截分支改为无条件跳转（不写死 SHA-256 或偏移）。官方 `%LOCALAPPDATA%\Programs\Antigravity` 始终只读不改，`npm run doctor` 会同时校验「官方保持 unpatched」与「哈基米已 patched」。
+- **`agy` CLI**：`npm run unlock:cli` 自动探测 `%LOCALAPPDATA%\agy\bin\agy.exe`（也可用 `--binary` 或环境变量 `AGY_CLI_BIN` 指定），补丁前会在状态目录生成 `.orig` 备份；`node scripts/cli-unlock.js --analyze` 仅做只读检测。
+- **签名说明**：官方 `language_server.exe` 本身未做 Authenticode 签名，补丁不影响运行；本机 `agy.exe` 由 Google LLC 签名，打补丁后其**本地副本**签名校验会失效（文件仍可正常运行，属区域解锁预期行为）。如需还原 `agy`，用备份覆盖或重装官方 CLI 即可。
+- **版本升级**：官方客户端升级后请重新运行 `.\build-hakimi.ps1`（或等待应用内自更新）以对新版本二进制重新打补丁；自更新沙盒会先完成地区解锁再进入「可重启更新」状态。
 
 ---
 
@@ -172,7 +182,7 @@ npm run doctor
 node scripts/doctor.js --json
 ```
 
-正常状态应显示 `0 FAIL -> PASS`，涵盖：官方纯净隔离校验、版本同步状态、Electron Fuse 状态、ASAR 注入模块就绪度、原生更新器接管与后台进程状态。
+正常状态应显示 `0 FAIL -> PASS`，涵盖：官方纯净隔离校验、版本同步状态、Electron Fuse 状态、`language_server.exe` 地区解锁状态、ASAR 注入模块就绪度、原生更新器接管、`agy` CLI 状态与后台进程状态。
 
 ### 常见问题（FAQ）
 
@@ -187,6 +197,10 @@ node scripts/doctor.js --json
      - 多账号冷切日志：`cold-switch.log` / `cold-switch-last-result.json`
      - 自动升级日志：`hakimi-upgrade-cold.log` / `hakimi-upgrade-last-result.json`
    - 所有日志与状态文件均**不含任何 OAuth Token 明文**。
+5. **`npm run doctor` 显示 `language_server.exe 地区解锁补丁: FAIL`**
+   - 表示当前副本未打地区解锁补丁（可能构建时用了 `--skip-region-unlock`，或官方新版重构了该函数）。重新运行 `.\build-hakimi.ps1` 即可；若构建报「地区解锁补丁未匹配」，说明官方二进制结构已变化，需等待仓库适配更新，官方原版与已安装旧版本不受影响。
+6. **`agy` CLI 打补丁后提示签名无效 / Defender 告警**
+   - 这是预期现象：`agy.exe` 官方由 Google LLC 签名，修改后本地副本的 Authenticode 校验会失效（不影响运行）。补丁前会自动在状态目录生成 `.orig` 备份；如需还原，用备份覆盖回 `%LOCALAPPDATA%\agy\bin\agy.exe` 或重装官方 CLI。
 
 ---
 

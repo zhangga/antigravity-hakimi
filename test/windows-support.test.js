@@ -20,6 +20,9 @@ const updaterMod = require(path.join(ROOT, 'payload', 'dist', 'hakimi-updater'))
 const { buildRenderer } = require(path.join(ROOT, 'scripts', 'build-renderer'));
 const buildWin = require(path.join(ROOT, 'scripts', 'build-hakimi-win'));
 const doctor = require(path.join(ROOT, 'scripts', 'doctor'));
+const binaryUtils = require(path.join(ROOT, 'payload', 'dist', 'binary-utils'));
+const regionUnlock = require(path.join(ROOT, 'payload', 'dist', 'meter-region-unlock'));
+const cliUnlock = require(path.join(ROOT, 'payload', 'dist', 'meter-cli-unlock'));
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -60,14 +63,152 @@ function createSyntheticExeBuffer({ runAsNode = 1, integrity = 0, onlyAsar = 0 }
   return Buffer.concat([prefix, sentinel, header, flags, Buffer.from('TRAILER')]);
 }
 
-function createSyntheticWindowsApp(appDir, { version = '2.35.1', integrityFuse = 0 } = {}) {
+function initSyntheticPe32Plus(buf, options = {}) {
+  const textOff = options.textOff ?? 0x600;
+  const textRawSize = options.textRawSize ?? 0x1000;
+  const textRva = options.textRva ?? 0x1000;
+  const rdataOff = options.rdataOff ?? 0x1600;
+  const rdataRawSize = options.rdataRawSize ?? 0x1000;
+  const rdataRva = options.rdataRva ?? 0x2000;
+  buf.fill(0);
+  buf.write('MZ', 0, 'ascii');
+  buf.writeUInt32LE(0x80, 0x3c);
+  buf.writeUInt32LE(0x00004550, 0x80);
+  buf.writeUInt16LE(0x8664, 0x84); // IMAGE_FILE_MACHINE_AMD64
+  buf.writeUInt16LE(2, 0x86);
+  buf.writeUInt16LE(0xf0, 0x94);
+  buf.writeUInt16LE(0x0022, 0x96);
+  const opt = 0x98;
+  buf.writeUInt16LE(0x20b, opt); // PE32+
+  buf.writeBigUInt64LE(0x140000000n, opt + 24); // ImageBase
+  buf.writeUInt32LE(0x1000, opt + 32);
+  buf.writeUInt32LE(0x200, opt + 36);
+  const sect = opt + 0xf0;
+  buf.write('.text\0\0\0', sect, 'ascii');
+  buf.writeUInt32LE(textRawSize, sect + 8);
+  buf.writeUInt32LE(textRva, sect + 12);
+  buf.writeUInt32LE(textRawSize, sect + 16);
+  buf.writeUInt32LE(textOff, sect + 20);
+  buf.writeUInt32LE(0x60000020, sect + 36);
+  const sect2 = sect + 40;
+  buf.write('.rdata\0\0', sect2, 'ascii');
+  buf.writeUInt32LE(rdataRawSize, sect2 + 8);
+  buf.writeUInt32LE(rdataRva, sect2 + 12);
+  buf.writeUInt32LE(rdataRawSize, sect2 + 16);
+  buf.writeUInt32LE(rdataOff, sect2 + 20);
+  buf.writeUInt32LE(0x40000040, sect2 + 36);
+}
+
+function writeSyntheticPeGopclntab(buf, pclnBase, functions, options = {}) {
+  const minLC = options.minLC ?? 0x01;
+  const textStart = options.textStart ?? 0n;
+  const sentinelEndOff = options.sentinelEndOff ?? 0x900;
+  const fnOff = 0x100;
+  const pclnOff = 0x400;
+
+  Buffer.from([0xf1, 0xff, 0xff, 0xff, 0x00, 0x00, minLC, 0x08]).copy(buf, pclnBase);
+  buf.writeBigUInt64LE(BigInt(functions.length), pclnBase + 8);
+  buf.writeBigUInt64LE(BigInt(textStart), pclnBase + 24);
+  buf.writeBigUInt64LE(BigInt(fnOff), pclnBase + 32);
+  buf.writeBigUInt64LE(BigInt(pclnOff), pclnBase + 64);
+
+  const fnstart = pclnBase + fnOff;
+  const pcln = pclnBase + pclnOff;
+  const recBaseRelToPcln = (functions.length + 1) * 8 + 16;
+  let nameCursor = 0;
+  for (let i = 0; i < functions.length; i++) {
+    const fn = functions[i];
+    const nameBytes = Buffer.from(`${fn.name}\0`, 'ascii');
+    nameBytes.copy(buf, fnstart + nameCursor);
+    const funcoff = recBaseRelToPcln + i * 8;
+    buf.writeUInt32LE(fn.entryoff, pcln + i * 8);
+    buf.writeUInt32LE(funcoff, pcln + i * 8 + 4);
+    buf.writeUInt32LE(fn.entryoff, pcln + funcoff);
+    buf.writeInt32LE(nameCursor, pcln + funcoff + 4);
+    nameCursor += nameBytes.length;
+  }
+  buf.writeUInt32LE(sentinelEndOff, pcln + functions.length * 8);
+}
+
+function writeJcc8(buf, off, opcode, target) {
+  buf[off] = opcode;
+  buf[off + 1] = (target - (off + 2)) & 0xff;
+}
+
+function writeJcc32(buf, off, opcode, target) {
+  buf.writeUInt8(0x0f, off);
+  buf.writeUInt8(opcode, off + 1);
+  buf.writeInt32LE(target - (off + 6), off + 2);
+}
+
+/**
+ * Build a hermetic Windows PE32+ x86-64 Go binary fixture that mirrors the real
+ * official `language_server.exe` layout: PE headers + .text/.rdata + Go .gopclntab
+ * + an allowedTiers (BREAK_ONLY) and an ineligibleTiers (HAS_MATCH_BODY) loop.
+ */
+function buildSyntheticPeRegionFixture() {
+  const buf = Buffer.alloc(0x4000, 0);
+  initSyntheticPe32Plus(buf);
+  writeSyntheticPeGopclntab(
+    buf,
+    0x1800,
+    [
+      { entryoff: 0x000, name: 'internal/abi.(*RegArgs).Dump' },
+      {
+        entryoff: 0x100,
+        name: 'google3/third_party/jetski/language_server/auth_client/authclient.ValidateAndOnboardAccount',
+      },
+      { entryoff: 0x500, name: 'google3/third_party/jetski/language_server/auth_client.afterFn' },
+    ],
+    { sentinelEndOff: 0x900 }
+  );
+
+  const textOff = 0x600;
+  const fnStart = textOff + 0x100;
+  buf.fill(0x90, fnStart, fnStart + 0x400);
+
+  // ---- allowedTiers loop (BREAK_ONLY) ----
+  const loopTopA = fnStart + 0x30;
+  const pA = fnStart + 0x40;
+  const breakA = loopTopA + 0x32;
+  writeJcc8(buf, loopTopA, 0x7e, breakA); // jle breakA
+  Buffer.from([0x49, 0x83, 0xfa, 0x09]).copy(buf, pA); // cmp r10, 9
+  writeJcc8(buf, pA + 4, 0x75, loopTopA + 0x60); // jne (anywhere)
+  Buffer.from([0x49, 0xba, 0x66, 0x72, 0x65, 0x65, 0x2d, 0x74, 0x69, 0x65]).copy(buf, pA + 6); // movabs r10, "free-tie"
+  const tailA = pA + 0x17;
+  Buffer.from([0x41, 0x80, 0x7a, 0x08, 0x72]).copy(buf, pA + 0x10); // cmp byte [r10+8], 'r'
+  writeJcc8(buf, pA + 0x15, 0x75, loopTopA); // jne loopTopA
+  buf[tailA] = 0xeb;
+  buf[tailA + 1] = (breakA - (tailA + 2)) & 0xff; // jmp breakA
+
+  // ---- ineligibleTiers loop (HAS_MATCH_BODY) ----
+  const loopTopB = fnStart + 0xc0;
+  const pB = fnStart + 0xe0;
+  const farB = fnStart + 0x1c0;
+  writeJcc32(buf, loopTopB, 0x8e, farB); // jle farB (past match body)
+  Buffer.from([0x49, 0x83, 0xfb, 0x09]).copy(buf, pB); // cmp r11, 9
+  writeJcc32(buf, pB + 4, 0x85, loopTopB); // jne loopTopB
+  Buffer.from([0x49, 0xbb, 0x66, 0x72, 0x65, 0x65, 0x2d, 0x74, 0x69, 0x65]).copy(buf, pB + 10); // movabs r11, "free-tie"
+  Buffer.from([0x41, 0x80, 0x7a, 0x08, 0x72]).copy(buf, pB + 0x1a); // cmp byte [r10+8], 'r'
+  writeJcc32(buf, pB + 0x1f, 0x85, loopTopB); // jne loopTopB
+  Buffer.from([0x4d, 0x85, 0xe4]).copy(buf, pB + 0x25); // test r12, r12 (no immediate break)
+
+  return { buf, textOff, fnStart, pA, pB, loopTopA, loopTopB, tailA };
+}
+
+function createSyntheticWindowsApp(appDir, options = {}) {
+  const version = options.version ?? '2.35.1';
+  const integrityFuse = options.integrityFuse ?? 0;
   fs.mkdirSync(path.join(appDir, 'resources', 'bin'), { recursive: true });
   fs.writeFileSync(
     path.join(appDir, 'Antigravity.exe'),
     createSyntheticExeBuffer({ runAsNode: 1, integrity: integrityFuse })
   );
   fs.writeFileSync(path.join(appDir, 'Uninstall Antigravity.exe'), Buffer.from('UNINSTALLER'));
-  fs.writeFileSync(path.join(appDir, 'resources', 'bin', 'language_server.exe'), Buffer.from('MZ_FAKE_LS'));
+  fs.writeFileSync(
+    path.join(appDir, 'resources', 'bin', 'language_server.exe'),
+    options.languageServer || buildSyntheticPeRegionFixture().buf
+  );
 
   const asarSrc = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-win-asar-src-'));
   try {
@@ -222,6 +363,12 @@ test('buildHakimiWin --stage-only builds and passes doctor verification without 
       assert.equal(res.stageOnly, true);
       assert.equal(res.antigravityVersion, '2.35.1');
       assert.ok(res.stageDir && fs.existsSync(res.stageDir));
+      // Windows region unlock applied to the staged copy only
+      assert.equal(res.regionUnlock && res.regionUnlock.status, 'patched');
+      const stagedLs = path.join(res.stageDir, 'resources', 'bin', 'language_server.exe');
+      assert.equal(regionUnlock.analyzeRegionUnlock(stagedLs).status, 'patched');
+      const officialLs = path.join(fakeOfficial, 'resources', 'bin', 'language_server.exe');
+      assert.equal(regionUnlock.analyzeRegionUnlock(officialLs).status, 'unpatched');
       // Uninstaller excluded, dest untouched
       assert.equal(fs.existsSync(path.join(res.stageDir, 'Uninstall Antigravity.exe')), false);
       assert.equal(fs.existsSync(fakeDest), false);
@@ -266,6 +413,188 @@ test('buildHakimiWin fails fast when EnableEmbeddedAsarIntegrityValidation fuse 
         }),
       /EnableEmbeddedAsarIntegrityValidation/
     );
+  });
+});
+
+test('binary-utils parses Windows PE32+ Go pclntab and region-unlock patches x86-64 free-tier branch', () => {
+  const { buf, pA, pB } = buildSyntheticPeRegionFixture();
+
+  const pe = binaryUtils.parsePe64(buf);
+  assert.equal(pe.format, 'PE32+');
+  assert.equal(pe.arch, 'x86-64');
+  assert.equal(pe.textOff, 0x600);
+  assert.equal(pe.textVA, 0x140001000);
+  assert.ok(pe.sections.some((s) => s.name === '.rdata'));
+
+  assert.throws(() => binaryUtils.parsePe64(Buffer.from('MZ_FAKE_LS')), /目标文件过小|PE/);
+  assert.throws(() => binaryUtils.parsePe64(Buffer.from('not a pe file at all, just text')), /MZ|PE/);
+
+  const analysis = regionUnlock.analyzeRegionUnlock(buf);
+  assert.equal(analysis.ok, true);
+  assert.equal(analysis.format, 'PE32+');
+  assert.equal(analysis.arch, 'x86-64');
+  assert.equal(analysis.status, 'unpatched');
+  assert.equal(analysis.allowedTiersCount, 1);
+  assert.equal(analysis.branchOffset, pB + 4);
+  assert.equal(analysis.currentBytes.toString('hex'), '0f85d6ffffff');
+  assert.equal(analysis.patchedBytes.toString('hex'), '90e9d6ffffff');
+
+  withTempDir('hakimi-pe-region-', (dir) => {
+    const targetBin = path.join(dir, 'Hakimi', 'resources', 'bin', 'language_server.exe');
+    fs.mkdirSync(path.dirname(targetBin), { recursive: true });
+    fs.writeFileSync(targetBin, buf);
+    const allowedBefore = fs.readFileSync(targetBin).subarray(pA + 4, pA + 6);
+
+    const applied = regionUnlock.applyRegionUnlock(targetBin);
+    assert.equal(applied.ok, true);
+    assert.equal(applied.status, 'patched');
+    assert.equal(applied.alreadyPatched, false);
+
+    const diskBuf = fs.readFileSync(targetBin);
+    assert.equal(diskBuf.subarray(pB + 4, pB + 10).toString('hex'), '90e9d6ffffff');
+    assert.deepEqual(diskBuf.subarray(pA + 4, pA + 6), allowedBefore, 'allowedTiers loop must stay untouched');
+    assert.equal(regionUnlock.analyzeRegionUnlock(targetBin).status, 'patched');
+
+    const idempotent = regionUnlock.applyRegionUnlock(targetBin);
+    assert.equal(idempotent.ok, true);
+    assert.equal(idempotent.alreadyPatched, true);
+
+    assert.throws(
+      () =>
+        regionUnlock.applyRegionUnlock(
+          'C:\\Users\\Alice\\AppData\\Local\\Programs\\Antigravity\\resources\\bin\\language_server.exe'
+        ),
+      /Refusing to apply region unlock official Antigravity/
+    );
+  });
+});
+
+test('meter-cli-unlock supports Windows PE32+ agy.exe detection, analysis, patch and backup', () => {
+  withTempDir('hakimi-win-cli-unlock-', (dir) => {
+    const stateDir = path.join(dir, 'state');
+    const backupDir = path.join(dir, 'backups');
+    const localAppData = path.join(dir, 'AppData', 'Local');
+    const cliPath = path.join(localAppData, 'agy', 'bin', 'agy.exe');
+    fs.mkdirSync(path.dirname(cliPath), { recursive: true });
+    const { buf, pB } = buildSyntheticPeRegionFixture();
+    fs.writeFileSync(cliPath, buf);
+
+    // Windows CLI candidate discovery: %LOCALAPPDATA%\agy\bin\agy.exe
+    const detected = cliUnlock.detectAgyCliBinary({
+      platform: 'win32',
+      env: { LOCALAPPDATA: localAppData, PATH: '' },
+    });
+    assert.ok(
+      detected.candidatePaths.some((p) => p.toLowerCase() === path.resolve(cliPath).toLowerCase()),
+      'candidate paths should include %LOCALAPPDATA%\\agy\\bin\\agy.exe'
+    );
+    assert.equal(detected.found, true);
+    assert.equal(path.resolve(detected.realPath).toLowerCase(), path.resolve(cliPath).toLowerCase());
+
+    const pre = cliUnlock.analyzeAgyCli(cliPath, { stateDir });
+    assert.equal(pre.ok, true);
+    assert.equal(pre.found, true);
+    assert.equal(pre.format, 'PE32+');
+    assert.equal(pre.arch, 'x86-64');
+    assert.equal(pre.status, 'unpatched');
+    assert.equal(pre.regionUnlock.status, 'unpatched');
+
+    const applied = cliUnlock.applyAgyCliUnlock({
+      binaryPath: cliPath,
+      stateDir,
+      backupDir,
+      skipCodesign: true,
+    });
+    assert.equal(applied.ok, true);
+    assert.equal(applied.changed, true);
+    assert.equal(applied.signed, false);
+    assert.deepEqual(applied.patchedHooks, ['ValidateAndOnboardAccount']);
+    assert.ok(applied.backupPath && fs.existsSync(applied.backupPath));
+    assert.equal(fs.readFileSync(cliPath).subarray(pB + 4, pB + 10).toString('hex'), '90e9d6ffffff');
+
+    const post = cliUnlock.analyzeAgyCli(cliPath, { stateDir });
+    assert.equal(post.status, 'patched');
+    assert.equal(post.regionUnlock.status, 'patched');
+
+    const second = cliUnlock.applyAgyCliUnlock({
+      binaryPath: cliPath,
+      stateDir,
+      backupDir,
+      skipCodesign: true,
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.changed, false);
+    assert.equal(second.alreadyPatched, true);
+  });
+});
+
+test('buildHakimiWin aborts on unpatchedable language_server.exe unless --skip-region-unlock', () => {
+  withTempDir('hakimi-win-region-fail-', (dir) => {
+    const fakeOfficial = path.join(dir, 'OfficialBadLs');
+    const fakeDest = path.join(dir, 'HakimiDest');
+    createSyntheticWindowsApp(fakeOfficial, { languageServer: Buffer.from('MZ_FAKE_LS') });
+
+    assert.throws(
+      () =>
+        buildWin.buildHakimiWin({
+          from: fakeOfficial,
+          dest: fakeDest,
+          stageOnly: true,
+          quiet: true,
+        }),
+      /目标文件|language_server/
+    );
+
+    const skipped = buildWin.buildHakimiWin({
+      from: fakeOfficial,
+      dest: fakeDest,
+      stageOnly: true,
+      keepStage: true,
+      quiet: true,
+      skipRegionUnlock: true,
+    });
+    try {
+      assert.equal(skipped.ok, true);
+      assert.equal(skipped.regionUnlock, null);
+    } finally {
+      if (skipped.stageDir) fs.rmSync(skipped.stageDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('doctor reports Windows language_server.exe region unlock pass/fail and official read-only state', () => {
+  withTempDir('hakimi-win-doctor-region-', (dir) => {
+    const fakeOfficial = path.join(dir, 'Official');
+    const hakimiApp = path.join(dir, 'Hakimi');
+    createSyntheticWindowsApp(fakeOfficial, { version: '2.35.1' });
+    createSyntheticWindowsApp(hakimiApp, { version: '2.35.1' });
+
+    const before = doctor.runDoctor({
+      officialApp: fakeOfficial,
+      appPath: hakimiApp,
+      skipProcess: true,
+      skipCodesign: true,
+    });
+    const beforeCheck = before.checks.find((c) => c.id === 'hakimi_region_unlock');
+    assert.equal(beforeCheck.level, 'FAIL');
+    assert.match(beforeCheck.detail, /未处于已解锁状态/);
+    assert.equal(
+      before.checks.find((c) => c.id === 'official_region_unlock').level,
+      'OK',
+      'official fake source must stay unpatched'
+    );
+
+    regionUnlock.applyRegionUnlock(path.join(hakimiApp, 'resources', 'bin', 'language_server.exe'));
+
+    const after = doctor.runDoctor({
+      officialApp: fakeOfficial,
+      appPath: hakimiApp,
+      skipProcess: true,
+      skipCodesign: true,
+    });
+    const afterCheck = after.checks.find((c) => c.id === 'hakimi_region_unlock');
+    assert.equal(afterCheck.level, 'OK');
+    assert.match(afterCheck.detail, /已生效 \(PE32\+ x86-64/);
   });
 });
 
@@ -810,6 +1139,11 @@ test('Windows dual-source updater stages, verifies anti-lock detached runtime, a
     assert.equal(fs.existsSync(path.join(paths.cleanBaseDir, 'Antigravity-2.35.1.exe')), false);
     assert.equal(relaunches.length, 1);
     assert.equal(relaunches[0].bin, path.join(hakimiInstalled, 'Antigravity.exe'));
+    assert.equal(
+      regionUnlock.analyzeRegionUnlock(path.join(hakimiInstalled, 'resources', 'bin', 'language_server.exe')).status,
+      'patched',
+      'in-app staged upgrade must apply Windows language_server region unlock'
+    );
   });
 });
 

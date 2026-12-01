@@ -6,7 +6,7 @@
 
 ## 1. 项目概述
 
-- **运行环境**：macOS Apple Silicon (`arm64`)，Node.js `>=22.4.0`（`agy` CLI 地区解锁同时支持 Linux `x86-64` / `arm64`）。
+- **运行环境**：macOS Apple Silicon (`arm64`)，Node.js `>=22.4.0`；同时包含 Windows 10/11 x64 独立版分支（入口 `build-hakimi.ps1` / `scripts/build-hakimi-win.js`）。`language_server` 与 `agy` CLI 地区解锁覆盖 macOS ARM64 Mach-O、Linux ELF64 (`x86-64` / `arm64`) 与 Windows PE32+ (`x86-64`)。
 - **核心机制**：默认从官方更新源拉取/复用单槽位缓存最新 Antigravity（或通过 `--local` / `--from` 读取本地只读 `/Applications/Antigravity.app` / `.orig`），构建独立增强版桌面客户端 `/Applications/哈基米.app`。
 - **身份复用**：保留内部 `CFBundleIdentifier` (`com.google.antigravity`) 与主可执行文件名 `Antigravity`，以与官方客户端共享 Google 登录态、历史会话及用户数据目录，同时严格隔离应用二进制本身。
 
@@ -58,6 +58,16 @@ bash ./set-hakimi-icon.sh <img_path|--restore> [--raw-icon] [--restart]
 
 # 单独对本机 agy CLI 执行地区解锁
 npm run unlock:cli
+
+# Windows 独立版构建（本机官方 %LOCALAPPDATA%\Programs\Antigravity 只读源）
+# 默认一步到位：沙盒复制 + language_server.exe PE32+ 地区解锁 + ASAR 重打包 + agy CLI 联动 + 覆盖安装/启动
+npm run build:win
+npm run build:win:stage        # 仅在 %TEMP% 沙盒试构建与校验
+.\build-hakimi.ps1 --no-cli --no-restart --skip-region-unlock   # 排障开关示例
+
+# Windows 只读地区解锁状态检测
+node scripts/region-unlock.js --analyze "%LOCALAPPDATA%\Programs\Hakimi\resources\bin\language_server.exe"
+node scripts/cli-unlock.js --analyze
 ```
 
 ---
@@ -66,24 +76,26 @@ npm run unlock:cli
 
 - `build-hakimi.sh`：主构建脚本（默认拉取/复用官方最新签名版并共享单槽位 `clean-base` 缓存、断网回退本机源、可选图标处理、`language_server` 地区解锁、ASAR 重打包、`Contents/Resources/hakimi-build-meta.json` 写入、`ElectronAsarIntegrity` 同步、inode 刷新、持久化 `codesign` 签名、默认覆盖与自动重启/打开及 best-effort CLI 解锁；支持 `--stage-only` / `--local` / `--no-restart` / `--no-cli` / `--no-overwrite` / `--sign-identity` / `--adhoc` 并兼容旧参数）。
 - `set-hakimi-icon.sh`：针对已存在 `/Applications/哈基米.app` 原位替换 `Contents/Resources/icon.icns` 与 `app.asar/icon.png` 并刷新完整性与签名的轻量脚本。
+- `build-hakimi.ps1` / `scripts/build-hakimi-win.js`：Windows 10/11 独立版构建入口（只读本机官方 `%LOCALAPPDATA%\Programs\Antigravity`，`--stage-only` 沙盒试构建；沙盒复制后对 `resources\bin\language_server.exe` 执行 PE32+ 地区解锁、重打包 `app.asar`、生成多尺寸 `.ico` 快捷方式、best-effort 联动 `agy.exe` CLI 解锁，再原子替换到 `%LOCALAPPDATA%\Programs\Hakimi`；支持 `--no-cli` / `--skip-region-unlock` 排障开关）。
+- `scripts/package-win-release.js` / `install-hakimi.bat`：Windows 独立发布 zip 打包与双击安装入口。
 - `scripts/`：
   - `build-renderer.js`：将 `src/renderer/` 各源文件拼装编译为 `payload/dist/meter-renderer.js`。
   - `pack-hakimi-asar.js` / `replace-asar-icon.js`：委托 `payload/dist/hakimi-asar-packer.js` 解包官方 `app.asar`、清理遗留注入、写入 4 处 `dist/utils.js` 钩子、`dist/preload.js`（含 Context Meter、Markdown `remark-gfm` `singleTilde: false` 修复与简体中文注入）、Remote SSH 钩子（`dist/remote/bootstrapScript.js`、`dist/remote/remoteManager.js`）及 `dist/updater.js` 模块边界接管包装，支持替换内置 `icon.png`，并输出 Header SHA-256。
   - `build-macos-icon.js`：本地图片转换为 macOS `.icns` 与 `512x512` Dock PNG（默认按透明边缘自适应裁剪 + 圆角遮罩）。
-  - `region-unlock.js` / `cli-unlock.js` / `doctor.js`：账号地区解锁 CLI、`agy` CLI 地区解锁 CLI、只读健康诊断工具（含 `hakimi_updater` 与语义化 `hakimiAhead` 版本同步核查）。
+  - `region-unlock.js` / `cli-unlock.js` / `doctor.js`：账号地区解锁 CLI（macOS Mach-O / Linux ELF64 / Windows PE32+）、`agy` CLI 地区解锁 CLI、只读健康诊断工具（含 Windows `language_server.exe` 与官方只读状态核查、`hakimi_updater` 与语义化 `hakimiAhead` 版本同步核查）。
   - `lib/target-app-lifecycle.sh`：`build-hakimi.sh` 与 `set-hakimi-icon.sh` 共用的目标 `.app` 进程探测与零存活退出屏障。
 - `payload/dist/`：
   - `asar-engine.js`：纯 Node ASAR 读写引擎、`computeAsarHeaderSha256()`、`getHakimiAppPath()`、`assertNotOfficialAntigravityApp()`。
   - `hakimi-asar-packer.js`：自包含 ASAR 打包器（以 Buffer 读写内置载荷以兼容 Electron 虚拟 `app.asar` 自举、注入 Markdown `singleTilde` 修复并校验 `markdownFixReady`、包装接管 `dist/updater.js` 并保留 `dist/updater.orig.js`）。
-  - `hakimi-builder.js`：官方 `app-update.yml`/`latest-arm64-mac.yml` 解析与白名单 HTTPS 拉取（兼容仅含 `version` 的极简清单及去 `x-app-version` 重拉）、`SHA-512` 与 Google Developer ID 代码签名校验、基于公开 `github.com` Web 端点（`commits/main.atom` + Git Smart HTTP `info/refs` 兜底、Atom 快路径与 `maxBytes` 受限 `compare/*.patch` 双向祖先探测，零 `api.github.com` 调用）的 `main` 提交对比与 tarball 拉取、`hakimi-build-meta.json` 读写、APFS 沙盒试构建（`ELECTRON_RUN_AS_NODE=1`）及启动 Orphan GC。
+  - `hakimi-builder.js`：官方 `app-update.yml`/`latest-arm64-mac.yml`/`latest-x64-win.yml` 解析与白名单 HTTPS 拉取（兼容仅含 `version` 的极简清单及去 `x-app-version` 重拉）、`SHA-512` 与 Google Developer ID / Windows Authenticode 代码签名校验、基于公开 `github.com` Web 端点（`commits/main.atom` + Git Smart HTTP `info/refs` 兜底、Atom 快路径与 `maxBytes` 受限 `compare/*.patch` 双向祖先探测，零 `api.github.com` 调用）的 `main` 提交对比与 tarball 拉取、`hakimi-build-meta.json` 读写、APFS 沙盒试构建及 Windows 沙盒试构建（两者均包含 `region-unlock` 阶段）与启动 Orphan GC。
   - `hakimi-codesign.js`：共享 macOS 持久化代码签名身份管理器，负责签名元数据解析、按优先级解析签名身份（`--adhoc` / 显式身份 / 继承现有非 Google 持久证书 / 本机默认证书 `Hakimi Local Codesign` / 首次交互式自动建证与优雅回退）、防静默降级保护以及统一签名校验（打包进 `app.asar` 供 CLI 与应用内自更新/换图标共用）。
   - `hakimi-icon-manager.js`：自包含 macOS 图标转换、实时预览渲染（支持圆角遮罩切换）、ASAR `icon.png` 替换、默认图标自动快照与多源还原（只读官方包 → 单槽 `clean-base` 缓存 → 本地快照）、APFS CoW 沙盒校验及复用的脱离式冷替换编排（`scripts/build-macos-icon.js` 与 `scripts/replace-asar-icon.js` 均委托于本模块）。
   - `hakimi-updater.js`：双源静默检测与沙盒试构建状态机、不兼容版本跳过与仅哈基米升级回退（缺少官方底包 URL 时去 `x-app-version` 重拉完整清单）、`dist/updater.js` 接管桥接及 macOS 菜单栏更新项同步。
   - `hakimi-upgrade-helper.js`：零外部依赖的脱离式冷替换工作进程（仅用 Node 内置模块），负责官方包守卫、零存活退出屏障、`SingletonLock` 清理、同盘 APFS 原子替换（`.prev` 失败自动回滚）、单槽位 `clean-base` 缓存晋升与干净环境 `open -n` 拉起（同时服务于双源自更新与应用内换图标，通过 `job.resultPath` 隔离结果回执）。
-  - `binary-utils.js`：公共 Go `.gopclntab` 符号定位与 ARM64 `ValidateAndOnboardAccount` 分析工具。
+  - `binary-utils.js`：公共 Go `.gopclntab` 符号定位（Mach-O / ELF64 / Windows PE32+）与 ARM64 / x86-64 `ValidateAndOnboardAccount` 分支分析工具。
   - `modular-installer.js` / `modules-config.js`：`app.asar` 注入代码生成（含 Markdown `remark-gfm` `singleTilde: false` 预加载钩子 `generateMarkdownPreloadCode`）与状态目录持久化工具（含 `cleanupStaleSingletonLock()`、`inspectDiskModules().markdownFixReady` 与语义化 `checkAppVersionSync()`）。
-  - `meter-region-unlock.js`：自适应 Mach-O `__TEXT` + Go `.gopclntab`（`0xFFFFFFF1` / `0xFFFFFFF0`）符号解析器，定位 `authclient.ValidateAndOnboardAccount` 并修补 `"free-tier"` 分支。
-  - `meter-cli-unlock.js`（与 `unlock/agy-cli/agy-patch.py`）：macOS ARM64 Mach-O 与 Linux ELF64（`x86-64` PIE & `arm64`）`agy` CLI 自适应地区解锁。
+  - `meter-region-unlock.js`：自适应 Mach-O `__TEXT` / Windows PE32+ `.text` + Go `.gopclntab`（`0xFFFFFFF1` / `0xFFFFFFF0`）符号解析器，定位 `authclient.ValidateAndOnboardAccount` 并修补 `"free-tier"` 分支（ARM64 有条件跳转 / x86-64 `jne` 均为等价无条件跳转）。
+  - `meter-cli-unlock.js`（与 `unlock/agy-cli/agy-patch.py`）：macOS ARM64 Mach-O、Linux ELF64（`x86-64` PIE & `arm64`）与 Windows PE32+（`x86-64`，自动探测 `%LOCALAPPDATA%\agy\bin\agy.exe`）`agy` CLI 自适应地区解锁。
   - `meter-enhance.js`：仅限 `哈基米.app` 副本的后台 `language_server` 进程检测与重启辅助模块。
   - `meter-ssh.js`：Remote SSH 远端 Linux ELF64（`x86-64` & `arm64`，含 PIE `.rela.dyn` `firstmoduledata` 解析）自适应地区解锁、`bootstrapScript.js` POSIX `sh` 装饰器、远端会话内存注册表及 Electron `session.fetch` 代理通道。
   - `meter-account-cold-helper.js`：零外部依赖的脱离式冷切账号工作进程与公共钥匙串原语（仅用 Node 内置模块），负责零存活退出屏障、`SingletonLock` 清理、钥匙串原子换盘、账号局部残留清理、已保存账号引导状态还原、钥匙串身份/档位解析（区分 `Google AI Ultra 5x` / `20x`，以凭据内嵌身份为准防跨号覆盖）与干净环境 `open -n` 拉起。
@@ -99,6 +111,7 @@ npm run unlock:cli
   - `account-switcher.test.js`：macOS 钥匙串冷切引擎、零 `-w` 元数据探测、`Google AI Ultra 5x`/`20x` 档位识别、跨账号身份错配防护（`keychainLiveMismatch` / Vault 防覆盖）、`agy` CLI 拦截、账号局部残留清理与引导状态还原、退出屏障、独立 helper 零依赖运行与官方包守卫测试。
   - `message-fork.test.js`：`buildForkConversationRequest`、`buildForkedConversationTitle`（`[Fork]`/`[Fork N]` 递增防叠前缀）、`handleForkSession` IPC（含 `ForkConversation` + `UpdateConversationAnnotations`）、回复操作栏按钮挂载与槽位对齐、React Fiber `stepIndex` 解析、方案 A 单击/Shift+点击/右键双项菜单、旁路提问/Battle/原生按钮/已清理轮次/运行中过滤与 `disposeMessageFork` 清理测试。
   - `arm64-patches.test.js`：Mach-O / `.gopclntab` / ARM64 地区解锁与官方路径守卫测试。
+  - `windows-support.test.js`：Windows 独立版构建与自更新、PE32+ Go `.gopclntab` / x86-64 `ValidateAndOnboardAccount` 地区解锁、`agy.exe` CLI 检测/打补丁/备份、`doctor` 官方只读与补丁状态、FUSE/图标/Shell/账号冷切/双源升级等测试。
   - `asar-and-pruning.test.js`：语法校验、裁剪符号与零外发请求拦截扫描、DOM 结构与顶栏不变量、Markdown `remark-gfm` 单波浪线修复、热力图惰性渲染与隐藏标签页暂停轮询校验、ASAR 打包/图标替换、官方路径守卫、`doctor` 与重启退出屏障测试。
   - `cli-linux-elf.test.js` / `cli-region-unlock.test.js`：Linux ELF64（`x86-64` PIE & `arm64`）与 Python3 `agy-patch.py` 一致性及 CLI 地区解锁契约测试。
   - `model-quota.test.js`：模型额度分桶解析、左下角侧栏停靠/折叠记忆、Effort 速切、快捷键持久化与轮次后 10 分钟冷却刷新测试。
@@ -135,3 +148,8 @@ npm run unlock:cli
 5. **Remote SSH 远端引导与窗口隔离约束**
    - `meter-ssh.js` 注入 `dist/remote/bootstrapScript.js` 的 POSIX `sh` 代码必须在 `set -u` 下安全运行，且**严禁向 stdout 打印任何内容**（否则会破坏 Antigravity 的 `parseBootstrapLine` 通信协议）；远端补丁日志统一写入 `$agy_datadir/hakimi-patch.log`，失败必须 fail-open 并写 `.hakimi_skip` 防止无限重启循环。
    - `meter-main.js` 与 `local-api.js` 必须通过 `windowBackends.remoteBackendOf` 严格区分本机窗口与 SSH 窗口：**禁止**让 SSH 窗口的 `127.0.0.1:<remotePort>` 写入 `local-api.setLastKnownOrigin()` 或被 `findOriginFromElectronWebContents()` 误选；`shouldInterceptWindowClose()` 必须对 SSH 窗口直接返回 `false`，避免关闭 SSH 窗口时被隐藏而无法触发 `disposeHost`。
+6. **Windows 独立版构建与 PE32+ 地区解锁约束**
+   - 官方 `%LOCALAPPDATA%\Programs\Antigravity`（含 `resources\bin\language_server.exe`）必须保持只读；地区解锁只允许作用于构建 staging 副本与 `%LOCALAPPDATA%\Programs\Hakimi` 目标副本，任何写入前必须经 `assertNotOfficialAntigravityApp()` 守卫。
+   - 手动构建（`scripts/build-hakimi-win.js`）与双源自更新（`hakimi-builder.js` 的 `stageBuildHakimiWinApp`）**都必须**包含 `region-unlock` 阶段；补丁失败必须中止整套构建/更新（不得静默产出未解锁副本），仅 `--skip-region-unlock` 排障开关可显式跳过。
+   - Windows 官方 `language_server.exe` 未做 Authenticode 签名，PE 补丁不涉及重签名；但本机 `agy.exe` 由 Google LLC 签名，`meter-cli-unlock.js` 打补丁后其本地副本签名必然失效（预期行为），必须先写 `.orig` 备份再原子写入，且不得触碰官方安装目录。
+   - `doctor.js` 对 Windows 必须同时报告「官方 language_server.exe 保持 unpatched」与「哈基米 language_server.exe 已 patched」，官方二进制被改写须 FAIL；Windows 测试使用合成 PE32+ + Go `.gopclntab` 夹具，不得依赖本机官方二进制。

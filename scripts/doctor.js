@@ -111,7 +111,28 @@ function runDoctor(options = {}) {
       if (!fs.existsSync(officialLs)) {
         push('official_region_unlock', 'WARN', '官方 language_server.exe', `未找到 ${officialLs}`);
       } else {
-        push('official_region_unlock', 'OK', '官方 language_server.exe', '存在且保持只读隔离');
+        try {
+          const offRegWin = regionUnlock.analyzeRegionUnlock(officialLs, { quiet: true });
+          if (offRegWin.status === 'unpatched') {
+            push(
+              'official_region_unlock',
+              'OK',
+              '官方 language_server.exe',
+              '原始未改状态 (unpatched) 且保持只读隔离'
+            );
+          } else if (offRegWin.status === 'patched') {
+            push('official_region_unlock', 'FAIL', '官方 language_server.exe', '官方 language_server.exe 已被修改，违反只读守卫');
+          } else {
+            push(
+              'official_region_unlock',
+              'WARN',
+              '官方 language_server.exe',
+              `状态 ${offRegWin.status}${offRegWin.error ? `: ${offRegWin.error}` : ''}`
+            );
+          }
+        } catch (e) {
+          push('official_region_unlock', 'WARN', '官方 language_server.exe', `检测异常: ${e.message}`);
+        }
       }
     } else {
       const offPlistObj = readInfoPlistJson(officialPlist);
@@ -359,7 +380,26 @@ function runDoctor(options = {}) {
       push('hakimi_region_unlock', 'FAIL', 'language_server 二进制', `缺少 ${hakimiLs}`);
     } else {
       if (hakimiIsWin) {
-        push('hakimi_region_unlock', 'OK', 'language_server.exe 二进制', '已就绪（Windows PE32+ 地区解锁将于后续阶段接入）');
+        try {
+          const reg = regionUnlock.analyzeRegionUnlock(hakimiLs, { quiet: true });
+          if (reg.status === 'patched') {
+            push(
+              'hakimi_region_unlock',
+              'OK',
+              'language_server.exe 地区解锁补丁',
+              `已生效 (${reg.format || 'PE32+'} ${reg.arch || 'x86-64'}, ValidateAndOnboardAccount)`
+            );
+          } else {
+            push(
+              'hakimi_region_unlock',
+              'FAIL',
+              'language_server.exe 地区解锁补丁',
+              `未处于已解锁状态: ${reg.status}${reg.error ? ` (${reg.error})` : ''}，请重新运行 npm run build:win`
+            );
+          }
+        } catch (e) {
+          push('hakimi_region_unlock', 'FAIL', 'language_server.exe 地区解锁补丁', `分析失败: ${e.message}`);
+        }
       } else {
         try {
           const reg = regionUnlock.analyzeRegionUnlock(hakimiLs, { quiet: true });

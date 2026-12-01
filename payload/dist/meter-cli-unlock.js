@@ -9,7 +9,7 @@ const {
   assertNotOfficialAntigravityApp,
   isOfficialAntigravityPath,
 } = require('./asar-engine');
-const { sha256Buffer } = require('./binary-utils');
+const { sha256Buffer, parsePe64, findPeGoFunctions } = require('./binary-utils');
 const {
   parseMachOTextSection,
   findGoFunction,
@@ -22,6 +22,8 @@ const {
 } = require('./meter-ssh');
 
 const MH_MAGIC_64 = 0xfeedfacf;
+const PE_MACHINE_X64 = 0x8664;
+const PE_MACHINE_ARM64 = 0xaa64;
 const FUNC_REGION = 'authclient.ValidateAndOnboardAccount';
 
 function isSupportedCliExecutable(filePath) {
@@ -30,13 +32,21 @@ function isSupportedCliExecutable(filePath) {
     const stat = fs.statSync(filePath);
     if (!stat.isFile() || stat.size < 64) return false;
     fd = fs.openSync(filePath, 'r');
-    const hdr = Buffer.alloc(8);
-    const bytesRead = fs.readSync(fd, hdr, 0, 8, 0);
-    if (bytesRead < 6) return false;
+    const hdr = Buffer.alloc(4096);
+    const bytesRead = fs.readSync(fd, hdr, 0, hdr.length, 0);
+    if (bytesRead < 64) return false;
     if (hdr.readUInt32LE(0) === MH_MAGIC_64) return true;
     // 64-bit little-endian ELF (\x7fELF, EI_CLASS=2, EI_DATA=1)
     if (hdr[0] === 0x7f && hdr[1] === 0x45 && hdr[2] === 0x4c && hdr[3] === 0x46 && hdr[4] === 2 && hdr[5] === 1) {
       return true;
+    }
+    // Windows PE32+ (x86-64 / arm64): MZ + e_lfanew PE\0\0 signature + COFF machine
+    if (hdr[0] === 0x4d && hdr[1] === 0x5a) {
+      const eLfanew = hdr.readUInt32LE(0x3c);
+      if (eLfanew > 0 && eLfanew + 6 <= bytesRead && hdr.readUInt32LE(eLfanew) === 0x00004550) {
+        const machine = hdr.readUInt16LE(eLfanew + 4);
+        if (machine === PE_MACHINE_X64 || machine === PE_MACHINE_ARM64) return true;
+      }
     }
     return false;
   } catch {
@@ -49,11 +59,14 @@ function isSupportedCliExecutable(filePath) {
 }
 
 /**
- * Detect host `agy` CLI Mach-O (macOS) or ELF64 (Linux) binary while tracking
- * broken symlinks and strictly ignoring any path resolving inside official Antigravity.app.
+ * Detect host `agy` CLI binary: Mach-O (macOS), ELF64 (Linux) or PE32+ (Windows) while
+ * tracking broken symlinks and strictly ignoring any path resolving inside official Antigravity.
  */
 function detectAgyCliBinary(options = {}) {
+  const platform = options.platform || process.platform;
+  const env = options.env || process.env;
   const home = options.homeDir || os.homedir();
+  const cliNames = platform === 'win32' ? ['agy.exe', 'agy'] : ['agy'];
   const candidates = [];
   const pushCandidate = (p) => {
     if (!p || typeof p !== 'string') return;
@@ -66,20 +79,35 @@ function detectAgyCliBinary(options = {}) {
   } else if (Array.isArray(options.searchPaths)) {
     for (const sp of options.searchPaths) pushCandidate(sp);
   } else {
-    if (process.env.AGY_CLI_BIN) pushCandidate(process.env.AGY_CLI_BIN);
-    pushCandidate(path.join(home, '.local', 'bin', 'agy'));
-    pushCandidate(path.join(home, '.antigravity', 'antigravity', 'bin', 'agy'));
-    pushCandidate(path.join(home, '.antigravity', 'bin', 'agy'));
-    pushCandidate(path.join(home, 'bin', 'agy'));
+    if (env.AGY_CLI_BIN) pushCandidate(env.AGY_CLI_BIN);
+    for (const name of cliNames) {
+      pushCandidate(path.join(home, '.local', 'bin', name));
+      pushCandidate(path.join(home, '.antigravity', 'antigravity', 'bin', name));
+      pushCandidate(path.join(home, '.antigravity', 'bin', name));
+      pushCandidate(path.join(home, 'bin', name));
+    }
     if (!options.homeDir) {
-      if (process.platform === 'darwin') {
+      if (platform === 'darwin') {
         pushCandidate('/opt/homebrew/bin/agy');
       }
-      pushCandidate('/usr/local/bin/agy');
-      pushCandidate('/usr/bin/agy');
-      const pathDirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+      if (platform !== 'win32') {
+        pushCandidate('/usr/local/bin/agy');
+        pushCandidate('/usr/bin/agy');
+      } else {
+        // Official Windows agy CLI installs to %LOCALAPPDATA%\agy\bin\agy.exe
+        const localAppData = env.LOCALAPPDATA;
+        if (localAppData) {
+          pushCandidate(path.join(localAppData, 'agy', 'bin', 'agy.exe'));
+          pushCandidate(path.join(localAppData, 'Programs', 'agy', 'agy.exe'));
+          pushCandidate(path.join(localAppData, 'Programs', 'Antigravity', 'agy.exe'));
+        }
+        for (const key of ['ProgramFiles', 'ProgramFiles(x86)']) {
+          if (env[key]) pushCandidate(path.join(env[key], 'Antigravity', 'agy.exe'));
+        }
+      }
+      const pathDirs = String(env.PATH || '').split(path.delimiter).filter(Boolean);
       for (const dir of pathDirs) {
-        pushCandidate(path.join(dir, 'agy'));
+        for (const name of cliNames) pushCandidate(path.join(dir, name));
       }
     }
   }
@@ -164,6 +192,38 @@ function inspectCliBinaryLayout(buf) {
         goTextSource: goInfo.goTextSource,
       },
       funcs: goInfo.funcs,
+      totalSymbols: goInfo.nfunc,
+    };
+  }
+
+  // Windows PE32+ (x86-64 / arm64) Go compiled executable
+  if (buf[0] === 0x4d && buf[1] === 0x5a) {
+    let pe;
+    try {
+      pe = parsePe64(buf);
+    } catch (e) {
+      return { ok: false, format: 'PE32+', reason: e.message };
+    }
+    const goInfo = findPeGoFunctions(buf, pe, [FUNC_REGION]);
+    if (!goInfo.foundPcln) {
+      return {
+        ok: false,
+        format: 'PE32+',
+        arch: pe.arch,
+        reason: '未在 PE 二进制中检测到 Go .gopclntab 符号表（可能已被深度 strip 或非 Go 编译）',
+      };
+    }
+    const funcs = Object.create(null);
+    const hit = goInfo.funcs[FUNC_REGION];
+    if (hit) funcs[FUNC_REGION] = { ...hit, nfunc: goInfo.nfunc };
+    return {
+      ok: true,
+      container: {
+        format: 'PE32+',
+        arch: pe.arch,
+        goTextSource: goInfo.goTextSource,
+      },
+      funcs,
       totalSymbols: goInfo.nfunc,
     };
   }
@@ -433,43 +493,25 @@ function applyAgyCliUnlock(options = {}) {
   const patchedHooks = [];
 
   if (pre.regionUnlock.status === 'unpatched') {
-    if (pre.format === 'ELF64') {
-      const { branchOffset, currentBytes, patchedBytes } = pre.regionUnlock;
-      if (
-        !Number.isInteger(branchOffset) ||
-        branchOffset < 0 ||
-        !Buffer.isBuffer(currentBytes) ||
-        !Buffer.isBuffer(patchedBytes) ||
-        currentBytes.length !== patchedBytes.length ||
-        branchOffset + patchedBytes.length > buf.length ||
-        !buf.subarray(branchOffset, branchOffset + currentBytes.length).equals(currentBytes)
-      ) {
-        return { ok: false, code: 'REGION_SITE_CHANGED', error: 'CLI 地区分支与分析结果不一致，停止处理' };
-      }
-      patchedBytes.copy(buf, branchOffset);
-      const verified = analyzeElfRegionUnlock(buf);
-      if (!verified.ok || verified.status !== 'patched' || verified.branchOffset !== branchOffset) {
-        return { ok: false, code: 'REGION_VERIFY_FAILED', error: 'CLI 地区补丁内存校验失败，停止处理' };
-      }
-      patchedHooks.push('ValidateAndOnboardAccount');
-    } else {
-      const { branchOffset, patchedWord, currentWord } = pre.regionUnlock;
-      if (
-        !Number.isInteger(branchOffset) ||
-        branchOffset < 0 ||
-        branchOffset + 4 > buf.length ||
-        !Number.isInteger(patchedWord) ||
-        buf.readUInt32LE(branchOffset) !== currentWord
-      ) {
-        return { ok: false, code: 'REGION_SITE_CHANGED', error: 'CLI 地区分支与分析结果不一致，停止处理' };
-      }
-      buf.writeUInt32LE(patchedWord >>> 0, branchOffset);
-      const verified = analyzeRegionUnlock(buf);
-      if (!verified.ok || verified.status !== 'patched' || verified.branchOffset !== branchOffset) {
-        return { ok: false, code: 'REGION_VERIFY_FAILED', error: 'CLI 地区补丁内存校验失败，停止处理' };
-      }
-      patchedHooks.push('ValidateAndOnboardAccount');
+    const { branchOffset, currentBytes, patchedBytes } = pre.regionUnlock;
+    if (
+      !Number.isInteger(branchOffset) ||
+      branchOffset < 0 ||
+      !Buffer.isBuffer(currentBytes) ||
+      !Buffer.isBuffer(patchedBytes) ||
+      currentBytes.length === 0 ||
+      currentBytes.length !== patchedBytes.length ||
+      branchOffset + patchedBytes.length > buf.length ||
+      !buf.subarray(branchOffset, branchOffset + currentBytes.length).equals(currentBytes)
+    ) {
+      return { ok: false, code: 'REGION_SITE_CHANGED', error: 'CLI 地区分支与分析结果不一致，停止处理' };
     }
+    patchedBytes.copy(buf, branchOffset);
+    const verified = pre.format === 'ELF64' ? analyzeElfRegionUnlock(buf) : analyzeRegionUnlock(buf);
+    if (!verified.ok || verified.status !== 'patched' || verified.branchOffset !== branchOffset) {
+      return { ok: false, code: 'REGION_VERIFY_FAILED', error: 'CLI 地区补丁内存校验失败，停止处理' };
+    }
+    patchedHooks.push('ValidateAndOnboardAccount');
   }
 
   const afterSha = sha256Buffer(buf);

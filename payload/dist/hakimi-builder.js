@@ -1509,6 +1509,28 @@ function stageBuildHakimiWinApp(spec = {}, options = {}) {
     fs.mkdirSync(stageDir, { recursive: true });
     copyWinDirFiltered(sourceAppPath, stageAppPath, true);
 
+    // Stage 2: Windows region unlock on staged language_server.exe (official source stays read-only)
+    currentStage = 'region-unlock';
+    const stageWinLs = path.join(stageAppPath, 'resources', 'bin', 'language_server.exe');
+    if (!fs.existsSync(stageWinLs)) {
+      throw new Error('源应用缺少 resources\\bin\\language_server.exe，无法执行地区解锁');
+    }
+    const regionUnlockModWin = patcherRoot
+      ? require(path.join(patcherRoot, 'payload', 'dist', 'meter-region-unlock.js'))
+      : require('./meter-region-unlock');
+    const winUnlockRes = regionUnlockModWin.applyRegionUnlock(stageWinLs);
+    if (
+      !winUnlockRes ||
+      !winUnlockRes.ok ||
+      (winUnlockRes.status !== 'patched' && winUnlockRes.status !== 'already_patched')
+    ) {
+      throw new Error(winUnlockRes?.error || winUnlockRes?.message || 'language_server.exe 地区解锁补丁未匹配');
+    }
+    const winVerifyReg = regionUnlockModWin.analyzeRegionUnlock(stageWinLs);
+    if (!winVerifyReg || winVerifyReg.status !== 'patched') {
+      throw new Error(`language_server.exe 地区解锁复检失败: ${winVerifyReg?.status || 'unknown'}`);
+    }
+
     const stageAsar = path.join(stageAppPath, 'resources', 'app.asar');
     const targetInstalledAppPath = spec.targetInstalledAppPath
       ? path.resolve(String(spec.targetInstalledAppPath))
@@ -1534,7 +1556,7 @@ function stageBuildHakimiWinApp(spec = {}, options = {}) {
       }
     }
 
-    // Stage 2: Repack app.asar (utils + preload + SSH + updater wrapper + payload)
+    // Stage 3: Repack app.asar (utils + preload + SSH + updater wrapper + payload)
     currentStage = 'pack-asar';
     const packerMod = patcherRoot
       ? require(path.join(patcherRoot, 'scripts', 'pack-hakimi-asar.js'))
@@ -1552,7 +1574,7 @@ function stageBuildHakimiWinApp(spec = {}, options = {}) {
       throw new Error('app.asar 重打包失败');
     }
 
-    // Stage 3: Verify packed modules inside staging directory
+    // Stage 4: Verify packed modules inside staging directory
     currentStage = 'verify';
     const inspect = modulesConfig.inspectDiskModules(stageAsar);
     if (
@@ -1565,7 +1587,7 @@ function stageBuildHakimiWinApp(spec = {}, options = {}) {
       throw new Error(`Windows 沙盒产物模块校验失败: ${JSON.stringify(inspect)}`);
     }
 
-    // Stage 4: Write build metadata receipt
+    // Stage 5: Write build metadata receipt
     currentStage = 'build-meta';
     let hakimiVersion = spec.hakimiVersion || null;
     if (!hakimiVersion && patcherRoot && fs.existsSync(path.join(patcherRoot, 'package.json'))) {
@@ -1599,6 +1621,11 @@ function stageBuildHakimiWinApp(spec = {}, options = {}) {
       usingCustomIcon,
       inspect,
       buildMeta,
+      regionUnlock: {
+        status: 'patched',
+        format: winVerifyReg.format || winUnlockRes.format || 'PE32+',
+        arch: winVerifyReg.arch || winUnlockRes.arch || 'x86-64',
+      },
     };
   } catch (err) {
     try {

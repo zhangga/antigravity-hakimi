@@ -7,8 +7,8 @@
 ## 核心特性
 
 1. **账号地区 / Free-tier 自适应解锁与版本同步检测**
-   - [`meter-region-unlock.js`](payload/dist/meter-region-unlock.js) 动态解析 `language_server` Mach-O Go `.gopclntab` 符号表与 `authclient.ValidateAndOnboardAccount` 指令特征，自动定位 `"free-tier"` 限制分支并写入无条件跳转，不依赖写死 SHA-256 或固定偏移。
-   - **`agy` CLI 地区解锁（macOS ARM64 & Linux `x86-64` / `arm64`）**：[`meter-cli-unlock.js`](payload/dist/meter-cli-unlock.js) 与独立 Python 版 [`unlock/agy-cli/agy-patch.py`](unlock/agy-cli/agy-patch.py) 支持在 macOS 和 Linux（兼容 ELF64 PIE `.rela.dyn`）上对本机 `agy` CLI 二进制执行自适应地区解锁。
+   - [`meter-region-unlock.js`](payload/dist/meter-region-unlock.js) 动态解析 `language_server` 的 Go `.gopclntab` 符号表与 `authclient.ValidateAndOnboardAccount` 的 x86-64 / ARM64 指令特征，自动定位 `"free-tier"` 限制分支并写入无条件跳转，不依赖写死 SHA-256 或固定偏移。覆盖 macOS ARM64 Mach-O、Linux ELF64 与 **Windows PE32+（`resources\bin\language_server.exe`，手动构建与双源自更新共用同一补丁流程）**。
+   - **`agy` CLI 地区解锁（macOS ARM64 & Linux `x86-64` / `arm64` & Windows `x86-64` PE32+）**：[`meter-cli-unlock.js`](payload/dist/meter-cli-unlock.js) 与独立 Python 版 [`unlock/agy-cli/agy-patch.py`](unlock/agy-cli/agy-patch.py) 支持在 macOS 和 Linux（兼容 ELF64 PIE `.rela.dyn`）及 Windows（自动探测 `%LOCALAPPDATA%\agy\bin\agy.exe`）上对本机 `agy` CLI 二进制执行自适应地区解锁。
    - **语义化版本同步检测**：比对只读官方 `/Applications/Antigravity.app` 与 `/Applications/哈基米.app` 的 `CFBundleShortVersionString`，仅当官方版本**高于**哈基米版本时弹出同步提示；当哈基米通过内置升级超前于本地只读官方版时自动放行。
 
 2. **双源静默自动升级与一键原子冷替换**
@@ -98,8 +98,15 @@ Windows 下默认只读读取本机官方 `%LOCALAPPDATA%\Programs\Antigravity`�
 .\build-hakimi.ps1 --no-restart
 .\build-hakimi.ps1 --restore-icon
 
-# 只读健康诊断（官方纯净隔离、Electron Fuse、ASAR 模块、版本同步与运行进程）
+# 只读健康诊断（官方纯净隔离、Electron Fuse、ASAR 模块、版本同步、地区解锁与运行进程）
 npm run doctor
+
+# 仅解锁本机 agy CLI 地区限制（Windows PE32+ x64；自动探测 %LOCALAPPDATA%\agy\bin\agy.exe）
+npm run unlock:cli
+
+# 只读检测桌面端 language_server.exe / agy CLI 地区解锁状态
+node scripts/region-unlock.js --analyze "%LOCALAPPDATA%\Programs\Hakimi\resources\bin\language_server.exe"
+node scripts/cli-unlock.js --analyze
 
 # 终端管理多账号（Windows 凭据管理器原生 Vault，零明文落盘，亦可在桌面左下角浮层操作）
 npm run accounts -- status
@@ -107,7 +114,7 @@ npm run accounts -- save --label "主力号"
 npm run accounts -- switch <email>
 ```
 
-- **Windows 全特性同步与适配**：除完整双源静默自动升级（`latest-x64-win.yml` + `CN=Google LLC` 验签 + 7-Zip / 原生 `tar.exe` 拆包 + NTFS 原子冷替换）与 Windows 凭据管理器多账号冷切（含身份防串号校验与 Remote SSH 只读 Vault 远端切号）外，已同步支持 **消息级 Time-Travel Fork**、**原生模型列表显示/隐藏**、**Markdown 单波浪线修复**，以及面向 Windows 适配的 **Shell 代码块一键 `▶ 运行`**（支持 `powershell`/`pwsh`/`ps1`/`cmd`/`bat`/`bash` 识别与流式执行、UTF-8 编码、`taskkill /T /F` 进程树终止及 `wt.exe`/系统终端分流）。
+- **Windows 全特性同步与适配**：除完整双源静默自动升级（`latest-x64-win.yml` + `CN=Google LLC` 验签 + 7-Zip / 原生 `tar.exe` 拆包 + NTFS 原子冷替换）与 Windows 凭据管理器多账号冷切（含身份防串号校验与 Remote SSH 只读 Vault 远端切号）外，已同步支持 **Windows PE32+ `language_server.exe` 账号地区解锁**（手动构建与双源自更新都会对沙盒副本执行 `authclient.ValidateAndOnboardAccount` x86-64 补丁，官方原版始终只读未改；`--skip-region-unlock` 仅供排障）、**本机 `agy.exe` CLI 地区解锁联动**（`--no-cli` 可跳过）、**消息级 Time-Travel Fork**、**原生模型列表显示/隐藏**、**Markdown 单波浪线修复**，以及面向 Windows 适配的 **Shell 代码块一键 `▶ 运行`**（支持 `powershell`/`pwsh`/`ps1`/`cmd`/`bat`/`bash` 识别与流式执行、UTF-8 编码、`taskkill /T /F` 进程树终止及 `wt.exe`/系统终端分流）。
 
 ### 3. 在 Linux 开发机解锁 `agy` CLI 与 hub `language_server`（支持 `x86-64` / `arm64`）
 
@@ -198,6 +205,8 @@ bash ./build-hakimi.sh --stage-only --local
 ## 目录结构
 
 - `build-hakimi.sh`：一键拉取/复用官方最新签名版（断网自动回退本地源，也支持 `--local` / `--from`）、自定义图标处理、自适应地区解锁、ASAR 重打包、`hakimi-build-meta.json` 写入、`ElectronAsarIntegrity` 同步、`codesign` 签名、默认覆盖与自动打开/重启及 CLI 解锁脚本
+- `build-hakimi.ps1` / `scripts/build-hakimi-win.js`：Windows 10/11 独立版一键构建（只读本机官方 `%LOCALAPPDATA%\Programs\Antigravity`，在临时沙盒复制运行环境、注入增强模块、对沙盒副本 `resources\bin\language_server.exe` 执行 PE32+ 地区解锁、重打包 `app.asar`、生成多尺寸 `.ico` 快捷方式，并 best-effort 联动本机 `agy.exe` CLI 解锁后原子替换到 `%LOCALAPPDATA%\Programs\Hakimi`）
+- `scripts/package-win-release.js` / `install-hakimi.bat`：Windows 独立发布 zip 打包与双击安装入口
 - `set-hakimi-icon.sh`：针对已构建 `哈基米.app` 原位秒级替换/还原图标的轻量脚本
 - `scripts/`：
   - `build-renderer.js`：将 `src/renderer/*` 编译拼装为 `payload/dist/meter-renderer.js`
@@ -206,16 +215,16 @@ bash ./build-hakimi.sh --stage-only --local
   - `region-unlock.js` / `cli-unlock.js` / `doctor.js`：地区解锁 CLI、`agy` CLI 解锁 CLI、只读健康诊断工具
   - `lib/target-app-lifecycle.sh`：目标 `.app` 进程探测与零存活退出屏障公共库
 - `payload/dist/`：
-  - `asar-engine.js` / `hakimi-asar-packer.js` / `modular-installer.js` / `modules-config.js` / `binary-utils.js`：ASAR 读写与自包含打包、官方路径守卫、钩子注入（含 Markdown `singleTilde` 修复）、状态持久化（含语义化版本同步与 `markdownFixReady` 校验）与 Mach-O/ELF Go 符号解析公共工具
+  - `asar-engine.js` / `hakimi-asar-packer.js` / `modular-installer.js` / `modules-config.js` / `binary-utils.js`：ASAR 读写与自包含打包、官方路径守卫、钩子注入（含 Markdown `singleTilde` 修复）、状态持久化（含语义化版本同步与 `markdownFixReady` 校验）与 Mach-O / ELF64 / PE32+ Go 符号解析及 ARM64 / x86-64 指令特征分析公共工具
   - `hakimi-builder.js` / `hakimi-codesign.js` / `hakimi-updater.js` / `hakimi-upgrade-helper.js` / `hakimi-icon-manager.js`：官方源极简/完整清单拉取与 Google 验签、基于公开 GitHub Web 端点（`commits/main.atom` / `info/refs` / `compare/*.patch`，零 `api.github.com`）的 `main` 提交对比与沙盒试构建、持久化本机代码签名证书自动创建与身份继承、双源静默升级状态机与 `dist/updater.js` 接管桥接、应用内图标实时预览与沙盒替换/还原、零依赖脱离式 APFS 原子冷替换与 Orphan GC
-  - `meter-region-unlock.js` / `meter-cli-unlock.js` / `meter-ssh.js` / `meter-enhance.js`：桌面端与 `agy` CLI 地区解锁、Remote SSH 远端 ELF64 自动解锁、一次性远端账号冷切重启编排与会话通道、后台语言服务检测与重启
+  - `meter-region-unlock.js` / `meter-cli-unlock.js` / `meter-ssh.js` / `meter-enhance.js`：桌面端 `language_server`（macOS ARM64 Mach-O / Linux ELF64 / Windows PE32+）与 `agy` CLI 地区解锁、Remote SSH 远端 ELF64 自动解锁、一次性远端账号冷切重启编排与会话通道、后台语言服务检测与重启
   - `meter-account-cold-helper.js` / `meter-account-switcher.js`：macOS 钥匙串多账号冷切换独立工作进程与编排引擎（含钥匙串身份防错配、活动账号档位同步与 Remote SSH 只读 Vault 选号同步）
   - `meter-main.js` / `meter-shell-runner.js` / `local-api.js` / `meter-collector.js` / `meter-core.js` / `meter-storage.js`：主进程 IPC（含会话 Fork 与本机 Shell 代码块流式执行/工作区 `cwd` 解析路由）、本地 API、Token 历史与额度采集、Ultra `5x`/`20x` 套餐识别及纯 Token 统计分析
   - `i18n/i18n-runtime.js` & `i18n/zh-CN.json`：桌面端简体中文 DOM 翻译运行时与词库
 - `src/renderer/`：Context Meter 悬浮胶囊、消息级 Time-Travel Fork 按钮与右键双项菜单（`message-fork.js`）、Shell 代码块一键 `▶ 运行` 按钮与内嵌流式输出抽屉（`code-block-runner.js`）、原生模型列表显示/隐藏管理（`model-visibility.js`）、顶栏升级提示与设置面板、左下角模型额度与 Effort 速切卡片、自定义快捷键浮层、多账号冷切换浮层、速率对比与纯 Token 热力图源码
 - `unlock/agy-cli/agy-patch.py`：独立 Python 版 `agy` CLI 自适应地区解锁工具
 - `linux/`：Linux 专用轻量补丁工具（`hakimi-linux.py` / `hakimi-linux.sh` / `README.md`），同时覆盖 `agy` CLI 与 `~/.antigravity-hub-server/bin/*/language_server`，支持 `status` / `patch` / `restore` 与 systemd 用户定时器自动重打，不触碰桌面端安装目录
-- `test/`：自动化单元测试套件（持久化代码签名、Shell 代码块一键运行、双源自动升级与原子冷替换、应用内图标替换与还原、冷切账号与防错配、消息级 Time-Travel Fork、ARM64/ELF64 地区解锁与 Linux 独立工具、ASAR 打包与符号守卫、模型额度/显示隐藏与快捷键、Remote SSH）
+- `test/`：自动化单元测试套件（持久化代码签名、Shell 代码块一键运行、双源自动升级与原子冷替换、Windows 独立版构建/自更新/PE32+ 地区解锁、应用内图标替换与还原、冷切账号与防错配、消息级 Time-Travel Fork、ARM64/ELF64 地区解锁与 Linux 独立工具、ASAR 打包与符号守卫、模型额度/显示隐藏与快捷键、Remote SSH）
 
 ---
 
