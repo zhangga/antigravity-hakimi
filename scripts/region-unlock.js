@@ -37,21 +37,19 @@ if (require.main === module) {
       console.log(JSON.stringify(res, null, 2));
     } else if (res.ok) {
       const fnShort = String(res.fnName || 'authclient.ValidateAndOnboardAccount').split('/').pop();
-      const fmtBytes = (b) => (Buffer.isBuffer(b) ? b.toString('hex') : '');
+      const fmt32 = (w) => `0x${(w >>> 0).toString(16).padStart(8, '0')}`;
       if (mode === 'analyze') {
         console.log(
-          `  [${res.status}] ${fnShort} @ 0x${res.fnStart.toString(16)} (rel +0x${res.relOffsetInFn.toString(16)}, allowedTiers=${res.allowedTiersCount}, ${res.format} ${res.arch})`
+          `  [${res.status}] ${fnShort} @ 0x${res.fnStart.toString(16)} (rel +0x${res.relOffsetInFn.toString(16)}, allowedTiers=${res.allowedTiersCount})`
         );
       } else if (res.alreadyPatched) {
-        console.log(
-          `  already patched: ${fnShort} @ file 0x${res.branchOffset.toString(16)} (${fmtBytes(res.currentBytes)})`
-        );
+        console.log(`  already patched: ${fnShort} @ file 0x${res.branchOffset.toString(16)} (${fmt32(res.currentWord)})`);
       } else {
         console.log(
-          `  找到 ${fnShort} @ file offset 0x${res.fnStart.toString(16)} (len 0x${(res.fnEnd - res.fnStart).toString(16)}, allowedTiers=${res.allowedTiersCount}, ${res.format} ${res.arch})`
+          `  找到 ${fnShort} @ file offset 0x${res.fnStart.toString(16)} (len 0x${(res.fnEnd - res.fnStart).toString(16)}, allowedTiers=${res.allowedTiersCount})`
         );
         console.log(
-          `  patched: file 0x${res.branchOffset.toString(16)}  ${fmtBytes(res.currentBytes)}(jne) -> ${fmtBytes(res.patchedBytes)}(jmp)  target 0x${res.targetOffset.toString(16)}`
+          `  patched: file 0x${res.branchOffset.toString(16)}  ${fmt32(res.currentWord)}(b.ne) -> ${fmt32(res.patchedWord)}(b)  target 0x${res.targetOffset.toString(16)}`
         );
       }
     } else {

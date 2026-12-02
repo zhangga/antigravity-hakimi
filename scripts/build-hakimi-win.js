@@ -22,45 +22,7 @@ const PAYLOAD_DIST = path.join(ROOT, 'payload', 'dist');
 
 const asarEngine = require(path.join(PAYLOAD_DIST, 'asar-engine'));
 const modulesConfig = require(path.join(PAYLOAD_DIST, 'modules-config'));
-const regionUnlock = require(path.join(PAYLOAD_DIST, 'meter-region-unlock'));
 const { packHakimiAsar } = require(path.join(ROOT, 'scripts', 'pack-hakimi-asar'));
-
-/**
- * Apply the upstream region-unlock patch (authclient.ValidateAndOnboardAccount free-tier
- * branch) to the *staged copy* of `resources\bin\language_server.exe`.
- * The official install directory is never modified; failures abort the build so a
- * half-patched standalone copy is never installed.
- * @param {string} lsPath staged language_server.exe path
- */
-function applyWinRegionUnlock(lsPath) {
-  if (!fs.existsSync(lsPath)) {
-    const err = new Error(
-      `源应用缺少 resources\\bin\\language_server.exe: ${lsPath}（可用 --skip-region-unlock 跳过地区解锁）`
-    );
-    err.code = 'LANGUAGE_SERVER_MISSING';
-    throw err;
-  }
-  const applied = regionUnlock.applyRegionUnlock(lsPath);
-  if (!applied || !applied.ok || (applied.status !== 'patched' && applied.status !== 'already_patched')) {
-    const err = new Error(applied?.error || applied?.message || 'language_server.exe 地区解锁补丁未匹配');
-    err.code = applied?.code || 'REGION_UNLOCK_FAILED';
-    throw err;
-  }
-  const verify = regionUnlock.analyzeRegionUnlock(lsPath);
-  if (!verify || verify.status !== 'patched') {
-    const err = new Error(`language_server.exe 地区解锁复检失败: ${verify?.status || 'unknown'}`);
-    err.code = 'REGION_UNLOCK_VERIFY_FAILED';
-    throw err;
-  }
-  return {
-    status: 'patched',
-    alreadyPatched: Boolean(applied.alreadyPatched),
-    format: applied.format || verify.format || 'PE32+',
-    arch: applied.arch || verify.arch || 'x86-64',
-    branchOffset: applied.branchOffset,
-    sha256: verify.sha256 || null,
-  };
-}
 
 const FUSE_SENTINEL = Buffer.from('dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX', 'utf8');
 const FUSE_NAMES = [
@@ -633,7 +595,7 @@ function buildHakimiWin(rawOpts = {}) {
 
   let stageSucceeded = false;
   try {
-    log(`==> [1/6] 只读源检测: ${srcDir} (Antigravity v${antigravityVersion})`);
+    log(`==> [1/5] 只读源检测: ${srcDir} (Antigravity v${antigravityVersion})`);
     if (fuses.found) {
       log(
         `    Electron Fuses: RunAsNode=${Number(Boolean(fuses.flags.runAsNode))}, ` +
@@ -641,24 +603,8 @@ function buildHakimiWin(rawOpts = {}) {
       );
     }
 
-    log(`==> [2/6] 复制官方运行环境到沙盒目录: ${stageDir}`);
+    log(`==> [2/5] 复制官方运行环境到沙盒目录: ${stageDir}`);
     copyDirectoryFiltered(srcDir, stageDir, true);
-
-    // Windows region unlock: patch the staged language_server.exe copy only.
-    // Official `%LOCALAPPDATA%\Programs\Antigravity` always stays read-only.
-    const stageLsPath = path.join(stageDir, 'resources', 'bin', 'language_server.exe');
-    let regionUnlockRes = null;
-    if (rawOpts.skipRegionUnlock) {
-      log('==> [3/6] 跳过 language_server.exe 地区解锁 (--skip-region-unlock)');
-    } else {
-      log('==> [3/6] language_server.exe 地区解锁 (authclient.ValidateAndOnboardAccount)');
-      regionUnlockRes = applyWinRegionUnlock(stageLsPath);
-      log(
-        `    ${regionUnlockRes.format} ${regionUnlockRes.arch} 补丁${
-          regionUnlockRes.alreadyPatched ? '已存在' : '已写入'
-        } @ file 0x${Number(regionUnlockRes.branchOffset).toString(16)}`
-      );
-    }
 
     // Ensure renderer bundle exists
     const rendererBundlePath = path.join(PAYLOAD_DIST, 'meter-renderer.js');
@@ -696,7 +642,7 @@ function buildHakimiWin(rawOpts = {}) {
         } catch {}
       }
 
-      log('==> [4/6] 注入增强模块并重打包 resources\\app.asar');
+      log('==> [3/5] 注入增强模块并重打包 resources\\app.asar');
       const stageAsar = path.join(stageDir, 'resources', 'app.asar');
       var packRes = packHakimiAsar({
         srcAsar,
@@ -742,11 +688,11 @@ function buildHakimiWin(rawOpts = {}) {
       throw new Error(`沙盒产物模块校验失败: ${JSON.stringify(inspect)}`);
     }
 
-    log(`==> [5/6] 沙盒校验通过 (ASAR SHA-256: ${packRes.sha256.slice(0, 12)}…)`);
+    log(`==> [4/5] 沙盒校验通过 (ASAR SHA-256: ${packRes.sha256.slice(0, 12)}…)`);
 
     if (stageOnly) {
       stageSucceeded = true;
-      log(`==> [6/6] --stage-only 完成，未触碰目标目录与运行进程`);
+      log(`==> [5/5] --stage-only 完成，未触碰目标目录与运行进程`);
       return {
         ok: true,
         stageOnly: true,
@@ -760,12 +706,11 @@ function buildHakimiWin(rawOpts = {}) {
         asarHeaderSha256: packRes.sha256,
         fuses,
         inspect,
-        regionUnlock: regionUnlockRes,
       };
     }
 
     // Stop only existing processes under destDir
-    log(`==> [6/6] 检查并安装独立副本: ${destDir}`);
+    log(`==> [5/5] 检查并安装独立副本: ${destDir}`);
     const stopRes = stopWinProcessesUnderRoot(destDir);
     if (!stopRes.ok) {
       throw new Error(stopRes.error || '无法关闭运行中的 Hakimi 进程，请手动退出后重试');
@@ -791,30 +736,6 @@ function buildHakimiWin(rawOpts = {}) {
       launchRes = launchWinApp(destDir);
     }
 
-    // Best-effort: align the host `agy` CLI region lock (same behavior as macOS build-hakimi.sh).
-    // CLI unlock never affects the desktop language_server patch already staged above.
-    let cliUnlockRes = null;
-    if (rawOpts.unlockCli !== false) {
-      try {
-        const cliUnlock = require(path.join(PAYLOAD_DIST, 'meter-cli-unlock'));
-        const cliRes = cliUnlock.applyAgyCliUnlock({});
-        if (cliRes && cliRes.ok) {
-          cliUnlockRes = cliRes;
-          if (cliRes.changed) {
-            log(`==> 已解锁本机 agy CLI 地区限制: ${cliRes.targetPath}`);
-          } else if (cliRes.found) {
-            log(`==> 本机 agy CLI 已处于解锁状态: ${cliRes.targetPath || cliRes.binaryPath || ''}`);
-          } else {
-            log('==> 未检测到本机 agy CLI，跳过 CLI 地区解锁');
-          }
-        } else if (cliRes) {
-          log(`    [WARN] agy CLI 地区解锁跳过: ${cliRes.error || cliRes.code || 'unknown'}`);
-        }
-      } catch (e) {
-        log(`    [WARN] agy CLI 地区解锁异常: ${e.message}`);
-      }
-    }
-
     log('==> Windows 独立构建完成！');
     log(`    独立目录: ${destDir}`);
     log(`    官方原版: ${srcDir} (只读源，零修改)`);
@@ -837,8 +758,6 @@ function buildHakimiWin(rawOpts = {}) {
       swap: swapRes,
       shortcuts: shortcutRes,
       launch: launchRes,
-      regionUnlock: regionUnlockRes,
-      cliUnlock: cliUnlockRes,
     };
   } finally {
     if ((!stageSucceeded || (stageOnly && !keepStage)) && fs.existsSync(stageDir)) {
@@ -866,8 +785,6 @@ function parseCliArgs(argv) {
     forceConfig: false,
     skipConfig: false,
     allowIntegrityFuse: false,
-    skipRegionUnlock: false,
-    unlockCli: true,
     json: false,
     quiet: false,
     help: false,
@@ -891,8 +808,6 @@ function parseCliArgs(argv) {
     else if (arg === '--force-config') opts.forceConfig = true;
     else if (arg === '--skip-config') opts.skipConfig = true;
     else if (arg === '--allow-integrity-fuse') opts.allowIntegrityFuse = true;
-    else if (arg === '--skip-region-unlock') opts.skipRegionUnlock = true;
-    else if (arg === '--no-cli') opts.unlockCli = false;
     else if (arg === '--json') {
       opts.json = true;
       opts.quiet = true;
@@ -916,8 +831,6 @@ Options:
   --no-restart             构建完成后不自动启动/重启
   --no-shortcut            不创建开始菜单与桌面快捷方式
   --no-desktop-shortcut    仅创建开始菜单快捷方式，不创建桌面图标
-  --skip-region-unlock     跳过 language_server.exe 地区解锁（排障用，不建议）
-  --no-cli                 跳过本机 agy CLI 地区解锁联动
   --json                   输出结构化 JSON 结果
   -h, --help               显示帮助`);
 }
@@ -956,6 +869,5 @@ module.exports = {
   buildCleanLaunchEnv,
   launchWinApp,
   buildHakimiWin,
-  applyWinRegionUnlock,
   parseCliArgs,
 };

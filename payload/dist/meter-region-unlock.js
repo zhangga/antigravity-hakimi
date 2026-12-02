@@ -7,9 +7,6 @@ const {
   sha256Buffer,
   scanGopclntabBySuffix,
   analyzeArm64RegionInRange,
-  analyzeX64RegionInRange,
-  parsePe64,
-  findPeGoFunctions,
 } = require('./binary-utils');
 
 const MH_MAGIC_64 = 0xfeedfacf;
@@ -84,38 +81,16 @@ function parseMachOTextSection(buf) {
 }
 
 /**
- * Detect the executable container format and locate its .text section.
- * Supports Apple Silicon Mach-O (language_server/agy) and Windows PE32+ (.exe).
- * @param {Buffer} buf
- */
-function parseTargetBinary(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 64) {
-    throw new Error('目标文件不是有效的可执行二进制 (长度不足)');
-  }
-  if (buf.readUInt32LE(0) === MH_MAGIC_64) {
-    return parseMachOTextSection(buf);
-  }
-  if (buf[0] === 0x4d && buf[1] === 0x5a) {
-    return parsePe64(buf);
-  }
-  throw new Error('仅支持 Apple Silicon ARM64 Mach-O 或 Windows PE32+ (x86-64 / arm64) 可执行文件');
-}
-
-/**
- * Scan Go .gopclntab to locate a Mach-O function's [fnStart, fnEnd) file offsets.
+ * Scan Go .gopclntab to locate a function's [fnStart, fnEnd) file offsets.
  * @param {Buffer} buf
  * @param {number} textOff
  * @param {string} targetSuffix
  */
 function findGoFunction(buf, textOff, targetSuffix = TARGET_FUNC_SUFFIX) {
   const res = scanGopclntabBySuffix(buf, [targetSuffix], { minLC: 0x04, textOff });
-  return pickGoFunction(res, targetSuffix);
-}
-
-function pickGoFunction(res, targetSuffix) {
   if (!res.foundPcln) return { foundPcln: false, name: null };
   const hit = res.funcs[targetSuffix];
-  if (!hit) return { foundPcln: true, name: null, nfunc: res.nfunc };
+  if (!hit) return { foundPcln: true, name: null };
   return {
     foundPcln: true,
     name: hit.name,
@@ -130,7 +105,7 @@ function pickGoFunction(res, targetSuffix) {
 /**
  * Analyze authclient.ValidateAndOnboardAccount using adaptive instruction-pattern matching.
  * Distinguishes allowedTiers (BREAK_ONLY) vs ineligibleTiers (HAS_MATCH_BODY) loops without
- * hardcoding SHA-256 or fixed offsets across macOS ARM64 Mach-O and Windows PE32+ (x64/arm64).
+ * hardcoding SHA-256 or fixed offset +0x294.
  * @param {string|Buffer} filePathOrBuf
  */
 function analyzeRegionUnlock(filePathOrBuf) {
@@ -153,107 +128,73 @@ function analyzeRegionUnlock(filePathOrBuf) {
 
   const sha256 = sha256Buffer(buf);
 
-  let container;
+  let macho;
   try {
-    container = parseTargetBinary(buf);
+    macho = parseMachOTextSection(buf);
   } catch (e) {
-    return { ok: false, status: 'unsupported', code: 'INVALID_BINARY', sha256, error: e.message };
+    return { ok: false, status: 'unsupported', code: 'INVALID_MACHO', sha256, error: e.message };
   }
 
-  let fn;
-  let goTextSource = null;
-  if (container.format === 'PE32+') {
-    const goInfo = findPeGoFunctions(buf, container, [TARGET_FUNC_SUFFIX]);
-    if (!goInfo.foundPcln) {
-      return {
-        ok: false,
-        status: 'pclntab_missing',
-        code: 'PCLNTAB_NOT_FOUND',
-        format: container.format,
-        arch: container.arch,
-        sha256,
-        error: '找不到 Go .gopclntab 符号表，二进制格式可能已变更',
-      };
-    }
-    fn = pickGoFunction(goInfo, TARGET_FUNC_SUFFIX);
-    goTextSource = goInfo.goTextSource || null;
-    if (!fn.name) {
-      return {
-        ok: false,
-        status: 'symbol_missing',
-        code: 'SYMBOL_NOT_FOUND',
-        format: container.format,
-        arch: container.arch,
-        sha256,
-        error: `函数表中找不到 ${TARGET_FUNC_SUFFIX}，新版可能已重命名或重构`,
-      };
-    }
-  } else {
-    fn = findGoFunction(buf, container.textOff, TARGET_FUNC_SUFFIX);
-    if (!fn.foundPcln) {
-      return {
-        ok: false,
-        status: 'pclntab_missing',
-        code: 'PCLNTAB_NOT_FOUND',
-        format: container.format,
-        arch: container.arch,
-        sha256,
-        error: '找不到 Go .gopclntab 符号表，二进制格式可能已变更',
-      };
-    }
-    if (!fn.name) {
-      return {
-        ok: false,
-        status: 'symbol_missing',
-        code: 'SYMBOL_NOT_FOUND',
-        format: container.format,
-        arch: container.arch,
-        sha256,
-        error: `函数表中找不到 ${TARGET_FUNC_SUFFIX}，新版可能已重命名或重构`,
-      };
-    }
+  const fn = findGoFunction(buf, macho.textOff, TARGET_FUNC_SUFFIX);
+  if (!fn.foundPcln) {
+    return {
+      ok: false,
+      status: 'pclntab_missing',
+      code: 'PCLNTAB_NOT_FOUND',
+      sha256,
+      error: '找不到 Go .gopclntab 符号表，二进制格式可能已变更',
+    };
+  }
+  if (!fn.name) {
+    return {
+      ok: false,
+      status: 'symbol_missing',
+      code: 'SYMBOL_NOT_FOUND',
+      sha256,
+      error: `函数表中找不到 ${TARGET_FUNC_SUFFIX}，新版可能已重命名或重构`,
+    };
   }
 
-  const fnStart = Math.max(container.textOff, fn.fnStart);
+  const fnStart = Math.max(macho.textOff, fn.fnStart);
   const fnEnd = Math.min(buf.length, fn.fnEnd);
   if (fnEnd <= fnStart + 24) {
     return {
       ok: false,
       status: 'pattern_missing',
       code: 'FUNCTION_TOO_SMALL',
-      format: container.format,
-      arch: container.arch,
       fnName: fn.name,
       sha256,
       error: `${fn.name} 函数体过短，无法安全匹配`,
     };
   }
 
-  const analyzed =
-    container.arch === 'arm64'
-      ? analyzeArm64RegionInRange(buf, fnStart, fnEnd, fn.name)
-      : analyzeX64RegionInRange(buf, fnStart, fnEnd, fn.name);
-  const common = {
-    format: container.format,
-    arch: container.arch,
-    goTextSource,
-    sha256,
-  };
+  const analyzed = analyzeArm64RegionInRange(buf, fnStart, fnEnd, fn.name);
   if (!analyzed.ok) {
-    return { ...analyzed, ...common };
+    return { ...analyzed, sha256 };
   }
 
   return {
-    ...analyzed,
-    ...common,
-    relOffsetInFn: analyzed.cmpOffset - analyzed.fnStart,
+    ok: true,
+    status: analyzed.status,
+    fnName: analyzed.fnName,
+    fnStart: analyzed.fnStart,
+    fnEnd: analyzed.fnEnd,
+    cmpOffset: analyzed.cmpOffset,
+    branchOffset: analyzed.branchOffset,
+    relOffsetInFn: analyzed.relOffsetInFn,
+    targetOffset: analyzed.targetOffset,
+    currentWord: analyzed.currentWord,
+    patchedWord: analyzed.patchedWord,
+    allowedTiersCount: analyzed.allowedTiersCount,
+    hasFreeTieConst: analyzed.hasFreeTieConst,
+    uuid: macho.uuid,
+    sha256,
   };
 }
 
 /**
  * Apply unconditional branch patch at ineligibleTiers free-tier check in language_server.
- * Supports macOS ARM64 Mach-O and Windows PE32+ (x64/arm64) binaries.
- * Refuses official Antigravity install paths.
+ * Refuses official Antigravity.app paths.
  * @param {string} targetPath
  */
 function applyRegionUnlock(targetPath) {
@@ -265,50 +206,9 @@ function applyRegionUnlock(targetPath) {
     return { ...analysis, alreadyPatched: true };
   }
 
-  const { branchOffset, currentBytes, patchedBytes } = analysis;
-  if (
-    !Number.isInteger(branchOffset) ||
-    branchOffset < 0 ||
-    !Buffer.isBuffer(currentBytes) ||
-    !Buffer.isBuffer(patchedBytes) ||
-    currentBytes.length === 0 ||
-    currentBytes.length !== patchedBytes.length
-  ) {
-    return {
-      ...analysis,
-      ok: false,
-      status: 'patch_layout_invalid',
-      code: 'PATCH_LAYOUT_INVALID',
-      error: '地区解锁补丁字节与分析结果不一致，停止处理',
-    };
-  }
-
   const stat = fs.statSync(targetPath);
   const data = fs.readFileSync(targetPath);
-  if (
-    branchOffset + currentBytes.length > data.length ||
-    !data.subarray(branchOffset, branchOffset + currentBytes.length).equals(currentBytes)
-  ) {
-    return {
-      ...analysis,
-      ok: false,
-      status: 'site_changed',
-      code: 'REGION_SITE_CHANGED',
-      error: '地区分支文件内容与分析结果不一致，停止处理',
-    };
-  }
-  patchedBytes.copy(data, branchOffset);
-
-  const verify = analyzeRegionUnlock(data);
-  if (!verify.ok || verify.status !== 'patched' || verify.branchOffset !== branchOffset) {
-    return {
-      ...analysis,
-      ok: false,
-      status: 'verify_failed',
-      code: 'REGION_VERIFY_FAILED',
-      error: '地区解锁补丁内存校验失败，停止处理',
-    };
-  }
+  data.writeUInt32LE(analysis.patchedWord >>> 0, analysis.branchOffset);
 
   const tmpPath = `${targetPath}.region_tmp_${process.pid}`;
   fs.writeFileSync(tmpPath, data);
@@ -322,8 +222,8 @@ function applyRegionUnlock(targetPath) {
   };
 }
 
-function formatHexBytes(bytes) {
-  return Buffer.isBuffer(bytes) ? bytes.toString('hex') : '';
+function formatHex32(word) {
+  return `0x${(word >>> 0).toString(16).padStart(8, '0')}`;
 }
 
 if (require.main === module) {
@@ -362,18 +262,16 @@ if (require.main === module) {
       const fnShort = String(res.fnName || TARGET_FUNC_SUFFIX).split('/').pop();
       if (mode === 'analyze') {
         console.log(
-          `  [${res.status}] ${fnShort} @ 0x${res.fnStart.toString(16)} (rel +0x${res.relOffsetInFn.toString(16)}, allowedTiers=${res.allowedTiersCount}, ${res.format} ${res.arch})`
+          `  [${res.status}] ${fnShort} @ 0x${res.fnStart.toString(16)} (rel +0x${res.relOffsetInFn.toString(16)}, allowedTiers=${res.allowedTiersCount})`
         );
       } else if (res.alreadyPatched) {
-        console.log(
-          `  already patched: ${fnShort} @ file 0x${res.branchOffset.toString(16)} (${formatHexBytes(res.currentBytes)})`
-        );
+        console.log(`  already patched: ${fnShort} @ file 0x${res.branchOffset.toString(16)} (${formatHex32(res.currentWord)})`);
       } else {
         console.log(
-          `  找到 ${fnShort} @ file offset 0x${res.fnStart.toString(16)} (len 0x${(res.fnEnd - res.fnStart).toString(16)}, allowedTiers=${res.allowedTiersCount}, ${res.format} ${res.arch})`
+          `  找到 ${fnShort} @ file offset 0x${res.fnStart.toString(16)} (len 0x${(res.fnEnd - res.fnStart).toString(16)}, allowedTiers=${res.allowedTiersCount})`
         );
         console.log(
-          `  patched: file 0x${res.branchOffset.toString(16)}  ${formatHexBytes(res.currentBytes)}(jne) -> ${formatHexBytes(res.patchedBytes)}(jmp)  target 0x${res.targetOffset.toString(16)}`
+          `  patched: file 0x${res.branchOffset.toString(16)}  ${formatHex32(res.currentWord)}(b.ne) -> ${formatHex32(res.patchedWord)}(b)  target 0x${res.targetOffset.toString(16)}`
         );
       }
     } else {
@@ -392,7 +290,6 @@ if (require.main === module) {
 
 module.exports = {
   parseMachOTextSection,
-  parseTargetBinary,
   findGoFunction,
   analyzeRegionUnlock,
   applyRegionUnlock,
