@@ -359,7 +359,16 @@ function runDoctor(options = {}) {
       push('hakimi_region_unlock', 'FAIL', 'language_server 二进制', `缺少 ${hakimiLs}`);
     } else {
       if (hakimiIsWin) {
-        push('hakimi_region_unlock', 'OK', 'language_server.exe 二进制', '已就绪（Windows PE32+ 地区解锁将于后续阶段接入）');
+        try {
+          const reg = regionUnlock.analyzeRegionUnlock(hakimiLs, { quiet: true });
+          if (reg.status === 'patched') {
+            push('hakimi_region_unlock', 'OK', '账号地区解锁补丁', `已生效 (PE32+ x86-64 ValidateAndOnboardAccount)`);
+          } else {
+            push('hakimi_region_unlock', 'FAIL', '账号地区解锁补丁', `未处于已解锁状态: ${reg.status} (${reg.error || ''})`);
+          }
+        } catch (e) {
+          push('hakimi_region_unlock', 'FAIL', '账号地区解锁补丁', `分析失败: ${e.message}`);
+        }
       } else {
         try {
           const reg = regionUnlock.analyzeRegionUnlock(hakimiLs, { quiet: true });

@@ -7,6 +7,9 @@ const {
   sha256Buffer,
   scanGopclntabBySuffix,
   analyzeArm64RegionInRange,
+  parsePe64,
+  findPeGoFunctions,
+  analyzeX64RegionInRange,
 } = require('./binary-utils');
 
 const MH_MAGIC_64 = 0xfeedfacf;
@@ -103,9 +106,86 @@ function findGoFunction(buf, textOff, targetSuffix = TARGET_FUNC_SUFFIX) {
 }
 
 /**
+ * Analyze a Windows PE32+ (x86-64 / arm64) language_server.exe for the
+ * free-tier branch of authclient.ValidateAndOnboardAccount.
+ * @param {Buffer} buf
+ * @param {string} sha256
+ */
+function analyzePeRegionUnlockBuffer(buf, sha256) {
+  let pe;
+  try {
+    pe = parsePe64(buf);
+  } catch (e) {
+    return { ok: false, status: 'unsupported', code: 'INVALID_PE', format: 'PE', sha256, error: e.message };
+  }
+
+  if (pe.arch !== 'x86-64') {
+    return {
+      ok: false,
+      status: 'unsupported',
+      code: 'UNSUPPORTED_PE_ARCH',
+      format: 'PE32+',
+      arch: pe.arch,
+      sha256,
+      error: `暂不支持 ${pe.arch} PE 地区解锁（仅支持 x86-64）`,
+    };
+  }
+
+  const goInfo = findPeGoFunctions(buf, pe, [TARGET_FUNC_SUFFIX]);
+  if (!goInfo.foundPcln) {
+    return {
+      ok: false,
+      status: 'pclntab_missing',
+      code: 'PCLNTAB_NOT_FOUND',
+      format: 'PE32+',
+      arch: pe.arch,
+      sha256,
+      error: '找不到 Go .pclntab 符号表，二进制格式可能已变更',
+    };
+  }
+  const fn = goInfo.funcs[TARGET_FUNC_SUFFIX];
+  if (!fn) {
+    return {
+      ok: false,
+      status: 'symbol_missing',
+      code: 'SYMBOL_NOT_FOUND',
+      format: 'PE32+',
+      arch: pe.arch,
+      sha256,
+      error: `函数表中找不到 ${TARGET_FUNC_SUFFIX}，新版可能已重命名或重构`,
+    };
+  }
+
+  const textEnd = Math.min(buf.length, pe.text.rawPtr + pe.text.rawSize);
+  const fnStart = Math.max(pe.text.rawPtr, fn.fnStart);
+  const fnEnd = Math.min(textEnd, fn.fnEnd);
+  if (fnEnd <= fnStart + 24) {
+    return {
+      ok: false,
+      status: 'pattern_missing',
+      code: 'FUNCTION_TOO_SMALL',
+      format: 'PE32+',
+      fnName: fn.name,
+      sha256,
+      error: `${fn.name} 函数体过短，无法安全匹配`,
+    };
+  }
+
+  const analyzed = analyzeX64RegionInRange(buf, fnStart, fnEnd, fn.name);
+  return {
+    ...analyzed,
+    format: 'PE32+',
+    arch: pe.arch,
+    imageBase: pe.imageBase,
+    sha256,
+  };
+}
+
+/**
  * Analyze authclient.ValidateAndOnboardAccount using adaptive instruction-pattern matching.
  * Distinguishes allowedTiers (BREAK_ONLY) vs ineligibleTiers (HAS_MATCH_BODY) loops without
  * hardcoding SHA-256 or fixed offset +0x294.
+ * Supports macOS ARM64 Mach-O and Windows PE32+ x86-64 (language_server / language_server.exe).
  * @param {string|Buffer} filePathOrBuf
  */
 function analyzeRegionUnlock(filePathOrBuf) {
@@ -127,6 +207,11 @@ function analyzeRegionUnlock(filePathOrBuf) {
   }
 
   const sha256 = sha256Buffer(buf);
+
+  // Windows PE32+ (MZ / PE\0\0): Go amd64 language_server.exe
+  if (buf.length >= 2 && buf[0] === 0x4d && buf[1] === 0x5a) {
+    return analyzePeRegionUnlockBuffer(buf, sha256);
+  }
 
   let macho;
   try {
@@ -185,9 +270,13 @@ function analyzeRegionUnlock(filePathOrBuf) {
     targetOffset: analyzed.targetOffset,
     currentWord: analyzed.currentWord,
     patchedWord: analyzed.patchedWord,
+    currentBytes: analyzed.currentBytes,
+    patchedBytes: analyzed.patchedBytes,
+    branchLength: analyzed.branchLength,
     allowedTiersCount: analyzed.allowedTiersCount,
     hasFreeTieConst: analyzed.hasFreeTieConst,
     uuid: macho.uuid,
+    format: 'Mach-O',
     sha256,
   };
 }
@@ -208,12 +297,35 @@ function applyRegionUnlock(targetPath) {
 
   const stat = fs.statSync(targetPath);
   const data = fs.readFileSync(targetPath);
-  data.writeUInt32LE(analysis.patchedWord >>> 0, analysis.branchOffset);
+
+  if (analysis.patchedBytes && analysis.patchedBytes.length > 0) {
+    analysis.patchedBytes.copy(data, analysis.branchOffset);
+  } else {
+    data.writeUInt32LE(analysis.patchedWord >>> 0, analysis.branchOffset);
+  }
 
   const tmpPath = `${targetPath}.region_tmp_${process.pid}`;
   fs.writeFileSync(tmpPath, data);
-  fs.chmodSync(tmpPath, stat.mode & 0o777);
-  fs.renameSync(tmpPath, targetPath);
+  try {
+    fs.chmodSync(tmpPath, stat.mode & 0o777);
+  } catch {}
+
+  try {
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    const retryable = err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES');
+    if (!retryable) throw err;
+    // Windows: clear read-only attribute then retry, fall back to in-place write
+    try {
+      fs.chmodSync(targetPath, 0o666);
+      fs.renameSync(tmpPath, targetPath);
+    } catch {
+      fs.writeFileSync(targetPath, data);
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {}
+    }
+  }
 
   return {
     ...analysis,
@@ -260,18 +372,25 @@ if (require.main === module) {
       console.log(JSON.stringify(res, null, 2));
     } else if (res.ok) {
       const fnShort = String(res.fnName || TARGET_FUNC_SUFFIX).split('/').pop();
+      const curHex = res.currentWord !== undefined
+        ? formatHex32(res.currentWord)
+        : res.currentBytes ? res.currentBytes.toString('hex') : '?';
+      const patHex = res.patchedWord !== undefined
+        ? formatHex32(res.patchedWord)
+        : res.patchedBytes ? res.patchedBytes.toString('hex') : '?';
+      const relInfo = Number.isFinite(res.relOffsetInFn) ? `rel +0x${res.relOffsetInFn.toString(16)}, ` : '';
       if (mode === 'analyze') {
         console.log(
-          `  [${res.status}] ${fnShort} @ 0x${res.fnStart.toString(16)} (rel +0x${res.relOffsetInFn.toString(16)}, allowedTiers=${res.allowedTiersCount})`
+          `  [${res.status}] ${fnShort} @ 0x${res.fnStart.toString(16)} (${relInfo}allowedTiers=${res.allowedTiersCount}, format=${res.format || 'Mach-O'})`
         );
       } else if (res.alreadyPatched) {
-        console.log(`  already patched: ${fnShort} @ file 0x${res.branchOffset.toString(16)} (${formatHex32(res.currentWord)})`);
+        console.log(`  already patched: ${fnShort} @ file 0x${res.branchOffset.toString(16)} (${curHex})`);
       } else {
         console.log(
-          `  找到 ${fnShort} @ file offset 0x${res.fnStart.toString(16)} (len 0x${(res.fnEnd - res.fnStart).toString(16)}, allowedTiers=${res.allowedTiersCount})`
+          `  找到 ${fnShort} @ file offset 0x${res.fnStart.toString(16)} (len 0x${(res.fnEnd - res.fnStart).toString(16)}, allowedTiers=${res.allowedTiersCount}, format=${res.format || 'Mach-O'})`
         );
         console.log(
-          `  patched: file 0x${res.branchOffset.toString(16)}  ${formatHex32(res.currentWord)}(b.ne) -> ${formatHex32(res.patchedWord)}(b)  target 0x${res.targetOffset.toString(16)}`
+          `  patched: file 0x${res.branchOffset.toString(16)}  ${curHex}(jne/b.ne) -> ${patHex}(jmp/b)  target 0x${res.targetOffset.toString(16)}`
         );
       }
     } else {

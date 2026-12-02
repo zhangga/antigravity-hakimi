@@ -22,6 +22,7 @@ const PAYLOAD_DIST = path.join(ROOT, 'payload', 'dist');
 
 const asarEngine = require(path.join(PAYLOAD_DIST, 'asar-engine'));
 const modulesConfig = require(path.join(PAYLOAD_DIST, 'modules-config'));
+const regionUnlock = require(path.join(PAYLOAD_DIST, 'meter-region-unlock'));
 const { packHakimiAsar } = require(path.join(ROOT, 'scripts', 'pack-hakimi-asar'));
 
 const FUSE_SENTINEL = Buffer.from('dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX', 'utf8');
@@ -606,6 +607,27 @@ function buildHakimiWin(rawOpts = {}) {
     log(`==> [2/5] 复制官方运行环境到沙盒目录: ${stageDir}`);
     copyDirectoryFiltered(srcDir, stageDir, true);
 
+    // Region / Free-tier unlock on the staged language_server.exe (official source stays read-only)
+    const stageLs = path.join(stageDir, 'resources', 'bin', 'language_server.exe');
+    let regionUnlockRes = null;
+    if (fs.existsSync(stageLs)) {
+      log('==> [2.5/5] 写入地区 / Free-tier 解锁补丁 (authclient.ValidateAndOnboardAccount)');
+      regionUnlockRes = regionUnlock.applyRegionUnlock(stageLs);
+      if (!regionUnlockRes.ok) {
+        if (regionUnlockRes.code === 'INVALID_PE' || regionUnlockRes.status === 'unsupported') {
+          log(`    ⚠️  跳过地区解锁（非受支持 PE）: ${regionUnlockRes.error}`);
+        } else {
+          throw new Error(`language_server.exe 地区解锁补丁未匹配: ${regionUnlockRes.error || regionUnlockRes.status}`);
+        }
+      } else {
+        const verifyReg = regionUnlock.analyzeRegionUnlock(stageLs);
+        if (!verifyReg.ok || verifyReg.status !== 'patched') {
+          throw new Error(`language_server.exe 地区解锁复检失败: ${verifyReg.status || verifyReg.error || 'unknown'}`);
+        }
+        log(`    已解锁 (PE32+ x86-64, file 0x${regionUnlockRes.branchOffset.toString(16)})`);
+      }
+    }
+
     // Ensure renderer bundle exists
     const rendererBundlePath = path.join(PAYLOAD_DIST, 'meter-renderer.js');
     if (!fs.existsSync(rendererBundlePath)) {
@@ -706,6 +728,7 @@ function buildHakimiWin(rawOpts = {}) {
         asarHeaderSha256: packRes.sha256,
         fuses,
         inspect,
+        regionUnlock: regionUnlockRes,
       };
     }
 
@@ -754,6 +777,7 @@ function buildHakimiWin(rawOpts = {}) {
       asarHeaderSha256: packRes.sha256,
       fuses,
       inspect,
+      regionUnlock: regionUnlockRes,
       hadRunning: stopRes.hadRunning,
       swap: swapRes,
       shortcuts: shortcutRes,

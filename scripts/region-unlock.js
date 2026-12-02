@@ -38,18 +38,25 @@ if (require.main === module) {
     } else if (res.ok) {
       const fnShort = String(res.fnName || 'authclient.ValidateAndOnboardAccount').split('/').pop();
       const fmt32 = (w) => `0x${(w >>> 0).toString(16).padStart(8, '0')}`;
+      const curHex = res.currentWord !== undefined
+        ? fmt32(res.currentWord)
+        : res.currentBytes ? res.currentBytes.toString('hex') : '?';
+      const patHex = res.patchedWord !== undefined
+        ? fmt32(res.patchedWord)
+        : res.patchedBytes ? res.patchedBytes.toString('hex') : '?';
+      const relInfo = Number.isFinite(res.relOffsetInFn) ? `rel +0x${res.relOffsetInFn.toString(16)}, ` : '';
       if (mode === 'analyze') {
         console.log(
-          `  [${res.status}] ${fnShort} @ 0x${res.fnStart.toString(16)} (rel +0x${res.relOffsetInFn.toString(16)}, allowedTiers=${res.allowedTiersCount})`
+          `  [${res.status}] ${fnShort} @ 0x${res.fnStart.toString(16)} (${relInfo}allowedTiers=${res.allowedTiersCount}, format=${res.format || 'Mach-O'})`
         );
       } else if (res.alreadyPatched) {
-        console.log(`  already patched: ${fnShort} @ file 0x${res.branchOffset.toString(16)} (${fmt32(res.currentWord)})`);
+        console.log(`  already patched: ${fnShort} @ file 0x${res.branchOffset.toString(16)} (${curHex})`);
       } else {
         console.log(
-          `  找到 ${fnShort} @ file offset 0x${res.fnStart.toString(16)} (len 0x${(res.fnEnd - res.fnStart).toString(16)}, allowedTiers=${res.allowedTiersCount})`
+          `  找到 ${fnShort} @ file offset 0x${res.fnStart.toString(16)} (len 0x${(res.fnEnd - res.fnStart).toString(16)}, allowedTiers=${res.allowedTiersCount}, format=${res.format || 'Mach-O'})`
         );
         console.log(
-          `  patched: file 0x${res.branchOffset.toString(16)}  ${fmt32(res.currentWord)}(b.ne) -> ${fmt32(res.patchedWord)}(b)  target 0x${res.targetOffset.toString(16)}`
+          `  patched: file 0x${res.branchOffset.toString(16)}  ${curHex}(jne/b.ne) -> ${patHex}(jmp/b)  target 0x${res.targetOffset.toString(16)}`
         );
       }
     } else {

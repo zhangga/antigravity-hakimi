@@ -1509,6 +1509,23 @@ function stageBuildHakimiWinApp(spec = {}, options = {}) {
     fs.mkdirSync(stageDir, { recursive: true });
     copyWinDirFiltered(sourceAppPath, stageAppPath, true);
 
+    // Stage 1.5: Region / Free-tier unlock on staged language_server.exe
+    currentStage = 'region-unlock';
+    const regionUnlockMod = patcherRoot
+      ? require(path.join(patcherRoot, 'payload', 'dist', 'meter-region-unlock.js'))
+      : require('./meter-region-unlock');
+    const stageLs = path.join(stageAppPath, 'resources', 'bin', 'language_server.exe');
+    if (fs.existsSync(stageLs)) {
+      const unlockRes = regionUnlockMod.applyRegionUnlock(stageLs, { quiet: true });
+      if (!unlockRes || !unlockRes.ok || (unlockRes.status !== 'patched' && unlockRes.status !== 'already_patched')) {
+        throw new Error(unlockRes?.error || 'language_server.exe 地区解锁补丁未匹配');
+      }
+      const verifyReg = regionUnlockMod.analyzeRegionUnlock(stageLs, { quiet: true });
+      if (!verifyReg || verifyReg.status !== 'patched') {
+        throw new Error(`language_server.exe 地区解锁复检失败: ${verifyReg?.status || 'unknown'}`);
+      }
+    }
+
     const stageAsar = path.join(stageAppPath, 'resources', 'app.asar');
     const targetInstalledAppPath = spec.targetInstalledAppPath
       ? path.resolve(String(spec.targetInstalledAppPath))
